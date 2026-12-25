@@ -9,12 +9,17 @@ Operating rules encoded here:
 
 from __future__ import annotations
 
+import base64
+import ipaddress
 import json
 import os
 import queue
 import re
+import socket
 import sqlite3
 import time
+import urllib.request
+from urllib.parse import urlparse
 from datetime import date, datetime, timedelta
 
 from flask import (
@@ -30,7 +35,9 @@ from flask import (
 
 import analytics as analytics_engine
 import events as eventlog
+import layout as layout_engine
 import lot_config
+import setup_data
 from ml_model.parking_prediction import predict_parking_demand
 from ml_model.slot_allocation import CATEGORY_TIER
 from timeutil import (
@@ -77,7 +84,12 @@ VIEW_TITLES = {
     "events": "Gate review",
     "history": "Ledger",
     "analytics": "Analytics",
+    "setup": "Set up the lot",
+    "hardware": "Hardware hub",
 }
+
+# Views an unconfigured site may still reach.
+SETUP_VIEWS = ("setup", "hardware")
 
 # Tier ranking: a vehicle may move into an equal or roomier bay, never tighter.
 TIER_RANK = {"small": 1, "medium": 2, "large": 3}
@@ -198,7 +210,11 @@ def serialise_reservation(row: sqlite3.Row, zone) -> dict:
 
 
 def normalise_plate(value) -> str:
-    return re.sub(r"\s+", "", str(value or "")).upper()[:PLATE_MAX_LENGTH]
+    # Only text is a plate. ``str()`` on a dict silently produced plates like
+    # "{'VEHICLE':" — real corruption that reached the database.
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return ""
+    return re.sub(r"\s+", "", str(value)).upper()[:PLATE_MAX_LENGTH]
 
 
 def plate_is_valid(plate: str) -> bool:
@@ -295,8 +311,18 @@ def bookings_by_slot(conn) -> dict[int, sqlite3.Row]:
 # ---------------------------------------------------------------------------
 
 
+def needs_setup() -> bool:
+    conn = get_db_connection()
+    try:
+        return not lot_config.configured(conn)
+    finally:
+        conn.close()
+
+
 @app.route("/")
 def home():
+    if needs_setup():
+        return redirect("/setup", code=302)
     return render_template(
         "index.html", view="dashboard", title=VIEW_TITLES["dashboard"]
     )
@@ -310,6 +336,8 @@ def view_page(view_name):
         return redirect("/", code=302)
     if view_name not in VIEW_TITLES:
         abort(404)
+    if view_name not in SETUP_VIEWS and needs_setup():
+        return redirect("/setup", code=302)
     return render_template(
         "index.html", view=view_name, title=VIEW_TITLES[view_name]
     )
@@ -330,6 +358,7 @@ def get_lot():
             "timezone": lot["timezone"],
             "tier_counts": lot["tier_counts"],
             "bays": lot["bays"],
+            "zones": lot["zones"],
             "updated_at": iso_utc(lot["updated_at"]),
             "server_time": iso_utc(utc_now()),
         }
@@ -407,7 +436,10 @@ def book_slot():
     vehicle = normalise_plate(data.get("vehicle"))
 
     if not vehicle:
-        return jsonify({"message": "Enter a vehicle number."}), 400
+        return jsonify({"message": "Enter a vehicle number as text, e.g. KA05HJ8821."}), 400
+
+    if not plate_is_valid(vehicle):
+        return jsonify({"message": "That is not a usable registration number."}), 400
 
     lot = current_lot()
     zone = site_zone(lot["timezone"])
@@ -427,23 +459,57 @@ def book_slot():
         occupied = set(bookings_by_slot(conn))
         occupied |= set(active_reservations(conn, zone, now))
 
-        available = next(
-            (slot for slot in range(1, lot["total_slots"] + 1) if slot not in occupied),
-            None,
-        )
+        requested = data.get("slot")
+        available = None
+        if requested not in (None, ""):
+            try:
+                wanted = int(requested)
+            except (TypeError, ValueError):
+                conn.rollback()
+                return jsonify({"message": "That bay number is not valid."}), 400
+            labels = {bay["id"] for bay in lot["bays"]}
+            if wanted not in labels:
+                conn.rollback()
+                return jsonify({"message": "That bay does not exist in this lot."}), 400
+            if wanted in occupied:
+                conn.rollback()
+                return jsonify({"message": "That bay is already taken."}), 409
+            available = wanted
+
+        if available is None:
+            available = next(
+                (bay["id"] for bay in lot["bays"] if bay["id"] not in occupied),
+                None,
+            )
         if available is None:
             conn.rollback()
             return jsonify({"message": "Parking is full."}), 400
 
+        vehicle_type = str(data.get("vehicle_type") or "").strip().lower() or None
+        if vehicle_type not in (None, "suv", "sedan", "hatchback", "ev"):
+            vehicle_type = None
+
         conn.execute(
-            "INSERT INTO bookings (vehicle_number, slot_number) VALUES (?, ?)",
-            (vehicle, available),
+            "INSERT INTO bookings (vehicle_number, slot_number, vehicle_type) VALUES (?, ?, ?)",
+            (vehicle, available, vehicle_type),
+        )
+        label = next((bay["label"] for bay in lot["bays"] if bay["id"] == available), str(available))
+        actor = str(data.get("attendant_id") or "operator").strip()[:40] or "operator"
+        eventlog.record_audit(
+            conn,
+            actor=actor,
+            action="manual_entry",
+            entity="bay",
+            entity_id=available,
+            after={"vehicle": vehicle, "slot_number": available, "vehicle_type": vehicle_type},
+            reason="Manual entry",
         )
         conn.commit()
         return jsonify(
             {
-                "message": f"Booking successful! Your slot is {available}.",
+                "message": f"{vehicle} parked in {label}.",
                 "slot_number": available,
+                "label": label,
                 "vehicle": vehicle,
             }
         )
@@ -949,6 +1015,31 @@ def scan_vehicle():
 
     conn = get_db_connection()
     try:
+        # Pre-read path: an LPR camera that already has the text (Hikvision,
+        # Dahua and Axis all can) pushes the plate instead of an image frame.
+        pushed_plate = normalise_plate(data.get("plate"))
+        if pushed_plate and not data.get("image"):
+            if not plate_is_valid(pushed_plate):
+                return jsonify({"message": "That plate is not a usable registration."}), 400
+            try:
+                confidence = float(data.get("confidence"))
+            except (TypeError, ValueError):
+                confidence = 0.9
+            confidence = max(0.0, min(1.0, confidence))
+            category = str(data.get("category") or "sedan").strip().lower()
+            if category not in ("suv", "sedan", "hatchback"):
+                category = "sedan"
+            meta = {"source": "lpr-webhook", "gate": data.get("gate") or "gate-1"}
+            if phase == "entry":
+                return _scan_entry(
+                    conn, lot, zone, now, pushed_plate, pushed_plate,
+                    category, confidence, None, meta, actor,
+                )
+            return _scan_exit(
+                conn, lot, pushed_plate, pushed_plate, category,
+                confidence, None, meta, actor,
+            )
+
         img = _decode_image(data)
         if img is None:
             _log_failure(conn, phase=phase, reason="unreadable_image")
@@ -2117,6 +2208,388 @@ def server_error(error):
 
 
 create_tables()
+
+# A brand-new site can start deliberately blank: "/" then lands on /setup
+# instead of an invented 12-bay lot.
+if os.environ.get("PARKPULSE_BLANK_START") == "1":
+    _blank = get_db_connection()
+    try:
+        setup_data.reset_site(_blank)
+    finally:
+        _blank.close()
+
+
+
+# ---------------------------------------------------------------------------
+# Zones, setup wizard and the demo site
+# ---------------------------------------------------------------------------
+
+
+def zone_states(conn, lot, now) -> dict[int, dict]:
+    """Per-bay operational state, shared by /api/zones and the 2D plan."""
+    zone = site_zone(lot["timezone"])
+    bookings = bookings_by_slot(conn)
+    active = active_reservations(conn, zone, now)
+    upcoming = upcoming_reservations(conn, zone, now)
+    tags = eventlog.watchlist_map(conn)
+
+    states: dict[int, dict] = {}
+    for bay in lot["bays"]:
+        slot = bay["id"]
+        booking = bookings.get(slot)
+        held = active.get(slot)
+        reservation = upcoming.get(slot) or held
+
+        vehicle = ""
+        vehicle_type = None
+        if booking is not None:
+            vehicle = booking["vehicle_number"]
+            vehicle_type = booking["vehicle_type"]
+        elif held is not None:
+            vehicle = held["vehicle_number"]
+
+        started = parse_db_utc(booking["booking_time"]) if booking is not None else None
+        occupied_for = (
+            max(0, int((now - started).total_seconds() // 60)) if started else None
+        )
+
+        if booking is not None or held is not None:
+            status = "occupied"
+        elif reservation is not None:
+            status = "reserved"
+        else:
+            status = "vacant"
+
+        states[slot] = {
+            "status": status,
+            "occupied": status == "occupied",
+            "reserved": status == "reserved",
+            "vehicle": vehicle,
+            "vehicle_type": vehicle_type,
+            "occupied_for_minutes": occupied_for,
+            "reservation": serialise_reservation(reservation, zone) if reservation else None,
+            "watchlist_tag": tags.get(vehicle) if vehicle else None,
+        }
+    return states
+
+
+@app.get("/api/setup/status")
+def setup_status():
+    conn = get_db_connection()
+    try:
+        lot = lot_config.read_lot(conn)
+        return jsonify(
+            {
+                "configured": lot_config.configured(conn),
+                "zones": len(lot["zones"]),
+                "bays": lot["total_slots"],
+                "lot_name": lot["name"],
+                "timezone": lot["timezone"],
+                "layout_types": list(lot_config.LAYOUT_TYPES),
+                "gate_types": list(lot_config.GATE_TYPES),
+                "tiers": list(lot_config.TIER_ORDER),
+            }
+        )
+    finally:
+        conn.close()
+
+
+@app.get("/api/zones")
+def get_zones():
+    now = utc_now()
+    conn = get_db_connection()
+    try:
+        lot = lot_config.read_lot(conn)
+        states = zone_states(conn, lot, now)
+        rows = []
+        for zone in lot["zones"]:
+            bays = [bay for bay in lot["bays"] if bay["zone_id"] == zone["id"]]
+            occupied = sum(1 for bay in bays if states[bay["id"]]["occupied"])
+            reserved = sum(1 for bay in bays if states[bay["id"]]["reserved"])
+            bay_count = len(bays)
+            rows.append(
+                {
+                    "id": zone["id"],
+                    "name": zone["name"],
+                    "layout_type": zone["layout_type"],
+                    "gate_type": zone["gate_type"],
+                    "bay_count": bay_count,
+                    "occupied": occupied,
+                    "reserved": reserved,
+                    "available": bay_count - occupied,
+                    "occupancy_ratio": round(occupied / bay_count, 3) if bay_count else 0.0,
+                }
+            )
+        return jsonify(
+            {
+                "lot_name": lot["name"],
+                "timezone": lot["timezone"],
+                "total_slots": lot["total_slots"],
+                "zones": rows,
+                "updated_at": iso_utc(now),
+            }
+        )
+    finally:
+        conn.close()
+
+
+@app.get("/api/zones/<int:zone_id>/layout")
+def get_zone_layout(zone_id: int):
+    now = utc_now()
+    conn = get_db_connection()
+    try:
+        lot = lot_config.read_lot(conn)
+        zone = next((z for z in lot["zones"] if z["id"] == zone_id), None)
+        if zone is None:
+            return jsonify({"message": "Zone not found."}), 404
+
+        bays = [bay for bay in lot["bays"] if bay["zone_id"] == zone_id]
+        states = zone_states(conn, lot, now)
+        plan = layout_engine.zone_plan(zone, bays)
+
+        cells = []
+        for cell in plan["cells"]:
+            bay = next((b for b in bays if b["id"] == cell["bay_id"]), None)
+            if bay is None:
+                continue
+            state = states[bay["id"]]
+            cells.append(
+                {
+                    **cell,
+                    "zone_id": zone_id,
+                    "status": state["status"],
+                    "occupied": state["occupied"],
+                    "reserved": state["reserved"],
+                    "vehicle": state["vehicle"],
+                    "vehicle_type": state["vehicle_type"],
+                    "occupied_for_minutes": state["occupied_for_minutes"],
+                    "reservation": state["reservation"],
+                    "watchlist_tag": state["watchlist_tag"],
+                }
+            )
+
+        occupied = sum(1 for cell in cells if cell["occupied"])
+        return jsonify(
+            {
+                "zone": zone,
+                "lot": {"name": lot["name"], "timezone": lot["timezone"]},
+                "plan": {
+                    "layout_type": plan["layout_type"],
+                    "gate_type": plan["gate_type"],
+                    "grid": plan["grid"],
+                    "lanes": plan["lanes"],
+                    "turnaround": plan["turnaround"],
+                    "gates": plan["gates"],
+                },
+                "bays": cells,
+                "summary": {
+                    "bay_count": len(cells),
+                    "occupied": occupied,
+                    "reserved": sum(1 for cell in cells if cell["reserved"]),
+                    "available": len(cells) - occupied,
+                    "occupancy_ratio": round(occupied / len(cells), 3) if cells else 0.0,
+                },
+                "server_time": iso_utc(now),
+            }
+        )
+    finally:
+        conn.close()
+
+
+@app.post("/api/setup/wizard")
+def setup_wizard():
+    payload = request.get_json(silent=True) or {}
+    try:
+        spec = setup_data.validate_wizard(payload)
+    except ValueError as error:
+        return jsonify({"message": str(error)}), 400
+
+    conn = get_db_connection()
+    try:
+        lot = setup_data.apply_wizard(conn, spec)
+    except ValueError as error:
+        conn.rollback()
+        return jsonify({"message": str(error)}), 400
+    except sqlite3.Error:
+        conn.rollback()
+        app.logger.exception("Setup wizard failed")
+        return jsonify({"message": "Could not save that layout."}), 500
+    finally:
+        conn.close()
+
+    return jsonify(
+        {
+            "ok": True,
+            "message": f"Saved {len(spec['zones'])} zone(s) and {lot['total_slots']} bays.",
+            "lot": {"name": lot["name"], "total_slots": lot["total_slots"], "timezone": lot["timezone"]},
+            "zones": lot["zones"],
+        }
+    )
+
+
+@app.post("/api/setup/reset")
+def setup_reset():
+    conn = get_db_connection()
+    try:
+        setup_data.reset_site(conn)
+    except sqlite3.Error:
+        conn.rollback()
+        app.logger.exception("Reset failed")
+        return jsonify({"message": "Could not reset the lot."}), 500
+    finally:
+        conn.close()
+    return jsonify({"ok": True, "message": "Lot cleared. Define your zones."})
+
+
+@app.post("/api/setup/demo")
+def setup_demo():
+    conn = get_db_connection()
+    try:
+        lot = setup_data.seed_demo(conn)
+    except (ValueError, sqlite3.Error):
+        conn.rollback()
+        app.logger.exception("Demo seed failed")
+        return jsonify({"message": "Could not load the demo lot."}), 500
+    finally:
+        conn.close()
+
+    return jsonify(
+        {
+            "ok": True,
+            "message": f"Demo lot loaded: {len(lot['zones'])} zones, {lot['total_slots']} bays.",
+            "lot": {"name": lot["name"], "total_slots": lot["total_slots"], "timezone": lot["timezone"]},
+            "zones": lot["zones"],
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# Hardware hub: outbound testers for cameras and gate relays
+# ---------------------------------------------------------------------------
+
+HARDWARE_TIMEOUT = 6.0
+HARDWARE_MAX_BYTES = 2_500_000
+
+
+def guard_outbound(url: str):
+    """Allow LAN gear, refuse anything pointing back inside this process."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Use an http:// or https:// URL.")
+    if not parsed.hostname:
+        raise ValueError("That URL has no host.")
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, None)
+    except socket.gaierror:
+        raise ValueError("That hostname did not resolve on this network.")
+    for info in infos:
+        address = ipaddress.ip_address(info[4][0])
+        if address.is_loopback or address.is_link_local or address.is_multicast or address.is_unspecified:
+            raise ValueError("That address points back at the server — use the camera's LAN IP.")
+    return parsed
+
+
+@app.post("/api/hardware/test/camera")
+def hardware_test_camera():
+    payload = request.get_json(silent=True) or {}
+    url = str(payload.get("url") or "").strip()
+    if not url:
+        return jsonify({"message": "Paste the camera snapshot URL."}), 400
+    try:
+        guard_outbound(url)
+    except ValueError as error:
+        return jsonify({"message": str(error)}), 400
+
+    started = time.monotonic()
+    try:
+        request_obj = urllib.request.Request(url, headers={"User-Agent": "ParkPulse/1.0"})
+        with urllib.request.urlopen(request_obj, timeout=HARDWARE_TIMEOUT) as response:
+            content_type = response.headers.get("Content-Type", "")
+            body = response.read(HARDWARE_MAX_BYTES + 1)
+            status = response.status
+    except Exception as error:  # noqa: BLE001 - surfaced to the operator verbatim
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "message": f"Camera did not answer: {error}",
+                    "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
+                }
+            ),
+            502,
+        )
+
+    elapsed = round((time.monotonic() - started) * 1000, 1)
+    if len(body) > HARDWARE_MAX_BYTES:
+        return jsonify({"ok": False, "message": "Snapshot is larger than 2.5 MB.", "elapsed_ms": elapsed}), 502
+    if not content_type.startswith("image/"):
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "message": f"That URL returned {content_type or 'no content type'}, not an image.",
+                    "elapsed_ms": elapsed,
+                }
+            ),
+            502,
+        )
+
+    encoded = base64.b64encode(body).decode("ascii")
+    return jsonify(
+        {
+            "ok": True,
+            "status": status,
+            "content_type": content_type,
+            "bytes": len(body),
+            "elapsed_ms": elapsed,
+            "data_url": f"data:{content_type};base64,{encoded}",
+        }
+    )
+
+
+@app.post("/api/hardware/test/relay")
+def hardware_test_relay():
+    payload = request.get_json(silent=True) or {}
+    url = str(payload.get("url") or "").strip()
+    if not url:
+        return jsonify({"message": "Paste the relay webhook URL."}), 400
+    try:
+        guard_outbound(url)
+    except ValueError as error:
+        return jsonify({"message": str(error)}), 400
+
+    body = json.dumps(
+        {"source": "parkpulse", "action": "test_pulse", "sent_at": iso_utc(utc_now())}
+    ).encode("utf-8")
+
+    started = time.monotonic()
+    try:
+        request_obj = urllib.request.Request(
+            url, data=body, headers={"Content-Type": "application/json"}, method="POST"
+        )
+        with urllib.request.urlopen(request_obj, timeout=HARDWARE_TIMEOUT) as response:
+            status = response.status
+            reply = response.read(1024).decode("utf-8", "replace")
+    except Exception as error:  # noqa: BLE001
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "message": f"Relay did not answer: {error}",
+                    "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
+                }
+            ),
+            502,
+        )
+
+    return jsonify(
+        {
+            "ok": True,
+            "status": status,
+            "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
+            "reply": reply[:400],
+        }
+    )
 
 
 if __name__ == "__main__":

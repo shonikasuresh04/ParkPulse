@@ -19,8 +19,10 @@ import { openScanDialog } from "./components/scan-dialog.js";
 import { toast } from "./components/toast.js";
 import * as analyticsView from "./views/analytics.js";
 import * as eventsView from "./views/events.js";
+import * as hardwareView from "./views/hardware.js";
 import * as historyView from "./views/history.js";
 import * as overviewView from "./views/overview.js";
+import * as setupView from "./views/setup.js";
 
 /** @typedef {'dashboard'|'events'|'history'|'analytics'} ViewName */
 
@@ -29,6 +31,8 @@ const ROUTES = {
   events: { path: "/events", title: "Gate review", view: eventsView },
   history: { path: "/history", title: "Ledger", view: historyView },
   analytics: { path: "/analytics", title: "Analytics", view: analyticsView },
+  setup: { path: "/setup", title: "Set up the lot", view: setupView },
+  hardware: { path: "/hardware", title: "Hardware hub", view: hardwareView },
 };
 
 /** @type {ViewName} */
@@ -409,6 +413,13 @@ function wireKeyboard() {
       return;
     }
 
+    if (key === "n") {
+      keyboard.preventDefault();
+      if (currentView !== "dashboard") showView("dashboard", { push: true });
+      overviewView.openManualEntry();
+      return;
+    }
+
     if (key === "s") {
       keyboard.preventDefault();
       openScanDialog();
@@ -493,6 +504,8 @@ function init() {
   eventsView.mount({ showView });
   historyView.mount({ showView });
   analyticsView.mount({ showView });
+  setupView.mount({ showView });
+  hardwareView.mount({ showView });
 
   wireChrome();
   wireKeyboard();

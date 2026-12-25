@@ -168,7 +168,7 @@ export function createEventFeed(options = {}) {
   function updateFreshness() {
     freshness.textContent = live.lastEventAt
       ? `Last ${sinceLabel(live.lastEventAt)}`
-      : "Waiting for the first read";
+      : "No gate reads yet — manual entry still works";
   }
 
   function atTop() {

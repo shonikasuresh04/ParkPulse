@@ -133,11 +133,19 @@ export class ApiError extends Error {
  * @param {{method?: string, body?: unknown, signal?: AbortSignal}} [options]
  * @returns {Promise<any>}
  */
+const REQUEST_TIMEOUT_MS = 9000;
+
 async function request(path, options = {}) {
   const { method = "GET", body, signal } = options;
 
+  // A gatehouse LAN can drop packets silently. Without a deadline the console
+  // would sit on a promise forever and never paint — the exact failure an
+  // operator reads as "the app is broken".
+  const controller = new AbortController();
+  const timeout = signal ? 0 : window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
   /** @type {RequestInit} */
-  const init = { method, signal, headers: { Accept: "application/json" } };
+  const init = { method, signal: signal || controller.signal, headers: { Accept: "application/json" } };
 
   if (body !== undefined) {
     init.headers = { ...init.headers, "Content-Type": "application/json" };
@@ -149,8 +157,13 @@ async function request(path, options = {}) {
   try {
     response = await fetch(path, init);
   } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    if (error instanceof DOMException && error.name === "AbortError") {
+      if (!signal) throw new ApiError("The lot service took too long to answer.", 0);
+      throw error;
+    }
     throw new ApiError("Can't reach the lot service. Check the server and retry.", 0);
+  } finally {
+    if (timeout) window.clearTimeout(timeout);
   }
 
   let payload = null;
@@ -188,6 +201,34 @@ function withQuery(params = {}) {
 export const api = {
   /** @returns {Promise<Lot>} */
   lot: () => request("/api/lot"),
+
+  /** @returns {Promise<{zones: any[], total_slots: number, lot_name: string}>} */
+  zones: () => request("/api/zones"),
+
+  /** @param {number} zoneId */
+  zoneLayout: (zoneId) => request(`/api/zones/${zoneId}/layout`),
+
+  setupStatus: () => request("/api/setup/status"),
+
+  /** @param {any} payload */
+  saveWizard: (payload) => request("/api/setup/wizard", { method: "POST", body: payload }),
+
+  loadDemo: () => request("/api/setup/demo", { method: "POST", body: {} }),
+
+  resetSite: () => request("/api/setup/reset", { method: "POST", body: {} }),
+
+  /**
+   * Manual entry: park a plate by hand, optionally into a specific bay.
+   * @param {{vehicle: string, slot?: number, vehicle_type?: string,
+   *          attendant_id?: string}} payload
+   */
+  book: (payload) => request("/api/book", { method: "POST", body: payload }),
+
+  /** @param {string} url */
+  testCamera: (url) => request("/api/hardware/test/camera", { method: "POST", body: { url } }),
+
+  /** @param {string} url */
+  testRelay: (url) => request("/api/hardware/test/relay", { method: "POST", body: { url } }),
 
   /**
    * @param {{limit?: number, offset?: number, sort?: string, dir?: string,
@@ -277,8 +318,18 @@ export const api = {
    */
   history: (params = {}) => request(`/api/history${withQuery(params)}`),
 
-  /** @param {string} vehicle */
-  book: (vehicle) => request("/api/book", { method: "POST", body: { vehicle } }),
+  /**
+   * Park a vehicle. Accepts the plate alone or a full booking payload
+   * ({vehicle, slot, vehicle_type, attendant_id}); the sheet needs the latter
+   * so the car lands in the bay the operator actually tapped.
+   * @param {string|{vehicle: string, slot?: number|null, vehicle_type?: string,
+   *                 attendant_id?: string|null}} payload
+   */
+  book: (payload) =>
+    request("/api/book", {
+      method: "POST",
+      body: typeof payload === "string" ? { vehicle: payload } : payload || {},
+    }),
 
   /** @param {string} vehicle */
   release: (vehicle) => request("/api/cancel", { method: "POST", body: { vehicle } }),
