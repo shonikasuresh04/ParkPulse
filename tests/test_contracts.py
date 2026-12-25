@@ -1004,3 +1004,36 @@ def test_lpr_camera_can_push_a_plate_without_an_image(client):
     # Garbage plates are refused before anything is written.
     refused = client.post("/api/scan", json={"plate": "!!", "phase": "entry"})
     assert refused.status_code == 400
+
+def test_book_refuses_a_nested_payload_without_writing_a_corrupt_plate(client):
+    """Regression: the check-in sheet used to post {"vehicle": {...}}, and the
+    server coerced the dict to text — parking a car under the plate
+    "{'VEHICLE':". A non-string plate must be refused, never normalised."""
+    client.post("/api/setup/demo")
+
+    refused = client.post("/api/book", json={"vehicle": {"vehicle": "KA09ZZ4321"}})
+    assert refused.status_code == 400
+    assert "text" in refused.get_json()["message"].lower()
+
+    slots = client.get("/api/slots").get_json()
+    assert not any("{" in (slot.get("vehicle") or "") for slot in slots)
+
+    printed = client.post("/api/book", json={"vehicle": "!!"})
+    assert printed.status_code == 400
+
+    # The shape the sheet actually sends still works, and lands in the named bay.
+    target = next(slot for slot in slots if not slot["occupied"] and not slot["reserved"])
+    booked = client.post(
+        "/api/book",
+        json={
+            "vehicle": "KA09ZZ4321",
+            "slot": target["id"],
+            "vehicle_type": "sedan",
+            "attendant_id": "ATT-07",
+        },
+    )
+    assert booked.status_code == 200, booked.get_json()
+    assert booked.get_json()["slot_number"] == target["id"]
+    after = client.get("/api/slots").get_json()
+    parked = next(slot for slot in after if slot["id"] == target["id"])
+    assert parked["vehicle"] == "KA09ZZ4321"

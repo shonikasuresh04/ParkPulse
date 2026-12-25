@@ -210,7 +210,11 @@ def serialise_reservation(row: sqlite3.Row, zone) -> dict:
 
 
 def normalise_plate(value) -> str:
-    return re.sub(r"\s+", "", str(value or "")).upper()[:PLATE_MAX_LENGTH]
+    # Only text is a plate. ``str()`` on a dict silently produced plates like
+    # "{'VEHICLE':" — real corruption that reached the database.
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return ""
+    return re.sub(r"\s+", "", str(value)).upper()[:PLATE_MAX_LENGTH]
 
 
 def plate_is_valid(plate: str) -> bool:
@@ -432,7 +436,10 @@ def book_slot():
     vehicle = normalise_plate(data.get("vehicle"))
 
     if not vehicle:
-        return jsonify({"message": "Enter a vehicle number."}), 400
+        return jsonify({"message": "Enter a vehicle number as text, e.g. KA05HJ8821."}), 400
+
+    if not plate_is_valid(vehicle):
+        return jsonify({"message": "That is not a usable registration number."}), 400
 
     lot = current_lot()
     zone = site_zone(lot["timezone"])

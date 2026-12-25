@@ -318,8 +318,18 @@ export const api = {
    */
   history: (params = {}) => request(`/api/history${withQuery(params)}`),
 
-  /** @param {string} vehicle */
-  book: (vehicle) => request("/api/book", { method: "POST", body: { vehicle } }),
+  /**
+   * Park a vehicle. Accepts the plate alone or a full booking payload
+   * ({vehicle, slot, vehicle_type, attendant_id}); the sheet needs the latter
+   * so the car lands in the bay the operator actually tapped.
+   * @param {string|{vehicle: string, slot?: number|null, vehicle_type?: string,
+   *                 attendant_id?: string|null}} payload
+   */
+  book: (payload) =>
+    request("/api/book", {
+      method: "POST",
+      body: typeof payload === "string" ? { vehicle: payload } : payload || {},
+    }),
 
   /** @param {string} vehicle */
   release: (vehicle) => request("/api/cancel", { method: "POST", body: { vehicle } }),

@@ -70,11 +70,20 @@ if (!(await reachable())) {
   process.exit(0);
 }
 
-// Make sure the console has a site to draw. Only seeds when nothing is configured.
-const zonesProbe = await fetch(`${BASE}/api/zones`).then((r) => r.json()).catch(() => ({ zones: [] }));
-if (!zonesProbe.zones || zonesProbe.zones.length === 0) {
-  console.log("· no zones configured — seeding the demo lot");
-  await fetch(`${BASE}/api/setup/demo`, { method: "POST" });
+// A repeatable check needs a known lot. POST /api/setup/demo wipes operations and
+// reseeds, so every run starts from the same 16 bays and 9 cars instead of
+// inheriting whatever the last run parked. PARKPULSE_KEEP_DB=1 tests a live site.
+if (!process.env.PARKPULSE_KEEP_DB) {
+  const seeded = await fetch(`${BASE}/api/setup/demo`, { method: "POST" })
+    .then((response) => response.ok)
+    .catch(() => false);
+  if (!seeded) console.log("· demo reseed failed — checking whatever the site holds");
+} else {
+  const zonesProbe = await fetch(`${BASE}/api/zones`).then((r) => r.json()).catch(() => ({ zones: [] }));
+  if (!zonesProbe.zones || zonesProbe.zones.length === 0) {
+    console.log("· no zones configured — seeding the demo lot");
+    await fetch(`${BASE}/api/setup/demo`, { method: "POST" });
+  }
 }
 
 const args = [...(process.env.PUPPETEER_ARGS ? JSON.parse(process.env.PUPPETEER_ARGS) : []),
@@ -165,17 +174,36 @@ try {
   await sleep(150);
 
   // Park a car for real, then release it: the whole zero-hardware loop.
-  const parkedPlate = "KA09ZZ4321";
+  // Unique per run, so a re-run against the same database never trips the
+  // duplicate-plate guard (which would show up as a 400 in the console).
+  const parkedPlate = `KA09ZZ${String(Date.now()).slice(-4)}`;
+  // Deliberately the LAST vacant bay, not the first: the recommendation is the
+  // lowest free bay, so tapping the last one proves the tapped bay is what gets
+  // posted. (The old client dropped the slot entirely and parked elsewhere.)
   const emptyBay = await page.evaluate(() => {
-    const tile = document.querySelector("#lotMap .bay--vacant");
+    const tiles = [...document.querySelectorAll("#lotMap .bay--vacant")];
+    const tile = tiles[tiles.length - 1];
     return tile ? { label: tile.dataset.label, bay: tile.dataset.bay } : null;
   });
   if (emptyBay) {
     await page.evaluate(({ bay }) => document.querySelector(`#lotMap .bay[data-bay="${bay}"]`).click(), emptyBay);
     await sleep(200);
+    check(
+      "check-in preselects the tapped bay, not just the recommendation",
+      await page.evaluate(({ bay }) => document.getElementById("ciBay")?.value === String(bay), emptyBay),
+    );
+    await page.evaluate(() => {
+      const input = document.getElementById("ciPlate");
+      input.value = "";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
     await page.type("#ciPlate", parkedPlate);
     await page.click("#checkinDialog button[type=submit]");
-    await sleep(400);
+    await sleep(600);
+    check(
+      "check-in sheet closes once the car is parked",
+      await page.evaluate(() => document.getElementById("checkinDialog")?.open === false),
+    );
     // The audit prompt asks once per browser profile.
     const attended = await page.evaluate(async () => {
       const dialog = document.getElementById("attendantDialog");
@@ -194,7 +222,12 @@ try {
         plate: tile?.textContent || "",
       };
     }, emptyBay.bay);
-    check("manual entry parks the car in the tapped bay", /occupied/i.test(state.status) || /4321/.test(state.plate.replace(/\\s/g, "")), `${state.status} · ${state.plate.replace(/\\s+/g, " ").slice(0, 40)}`);
+    const plateTail = parkedPlate.slice(-4);
+    check(
+      "manual entry parks the car in the tapped bay",
+      /occupied/i.test(state.status) && state.plate.replace(/\\s/g, "").includes(plateTail),
+      `${state.status} · ${state.plate.replace(/\\s+/g, " ").slice(0, 40)}`,
+    );
     if (attended) check("attendant prompt accepted the ID", true);
   }
 
