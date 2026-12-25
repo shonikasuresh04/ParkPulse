@@ -27,7 +27,7 @@ IST = ZoneInfo("Asia/Kolkata")
 def appmod(tmp_path, monkeypatch):
     """Fresh app module + empty schema backed by a temp database."""
     monkeypatch.setenv("PARKPULSE_DB", str(tmp_path / "test.db"))
-    for name in ("app", "events", "analytics", "lot_config", "timeutil"):
+    for name in ("app", "events", "analytics", "lot_config", "layout", "setup_data", "timeutil"):
         sys.modules.pop(name, None)
     module = importlib.import_module("app")
     module.create_tables()
@@ -792,3 +792,215 @@ def test_entrypoint_debug_is_opt_in(appmod):
     # The dev entrypoint must bind all interfaces, or the preview proxy cannot reach it.
     assert 'os.environ.get("PARKPULSE_HOST", "0.0.0.0")' in source
     assert "app.run(host=host" in source
+
+
+# --------------------------------------------------------------------------- #
+# Multi-zone site: zones, layouts, wizard, demo seeder
+# --------------------------------------------------------------------------- #
+
+def test_zones_roll_up_occupancy_per_zone(client):
+    client.post("/api/setup/demo")
+    payload = client.get("/api/zones").get_json()
+
+    zones = payload["zones"]
+    assert len(zones) == 2
+    assert [zone["name"] for zone in zones] == ["Ground Plaza", "Rooftop Deck"]
+    assert sum(zone["bay_count"] for zone in zones) == payload["total_slots"] == 16
+
+    for zone in zones:
+        assert zone["occupied"] + zone["available"] == zone["bay_count"]
+        assert 0.0 <= zone["occupancy_ratio"] <= 1.0
+    assert sum(zone["occupied"] for zone in zones) == 9
+
+
+@pytest.mark.parametrize("layout_type", ["dual_row", "perimeter", "grid"])
+def test_zone_layout_returns_geometry_for_every_layout(client, layout_type):
+    saved = client.post(
+        "/api/setup/wizard",
+        json={
+            "lot_name": "Test Yard",
+            "timezone": "Asia/Kolkata",
+            "zones": [
+                {
+                    "name": "Yard",
+                    "layout_type": layout_type,
+                    "gate_type": "separate",
+                    "tiers": {"large": 2, "medium": 3, "small": 3, "ev": 1},
+                }
+            ],
+        },
+    )
+    assert saved.status_code == 200, saved.get_json()
+
+    zone_id = client.get("/api/zones").get_json()["zones"][0]["id"]
+    layout = client.get(f"/api/zones/{zone_id}/layout").get_json()
+
+    assert layout["plan"]["layout_type"] == layout_type
+    assert layout["plan"]["grid"]["rows"] >= 1
+    assert layout["plan"]["grid"]["cols"] >= 1
+    assert len(layout["plan"]["gates"]) >= 1
+    assert len(layout["bays"]) == 9
+    for bay in layout["bays"]:
+        assert bay["row"] >= 0 and bay["col"] >= 0
+        assert bay["status"] in ("occupied", "vacant", "reserved")
+    # Every bay gets a distinct grid cell.
+    cells = {(bay["row"], bay["col"]) for bay in layout["bays"]}
+    assert len(cells) == len(layout["bays"])
+
+
+def test_demo_seed_fills_two_zones_nine_cars_and_history(client):
+    response = client.post("/api/setup/demo")
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["lot"]["total_slots"] == 16
+
+    lot = client.get("/api/lot").get_json()
+    assert len(lot["zones"]) == 2
+    assert lot["total_slots"] == 16
+    assert sum(lot["tier_counts"].values()) == 16
+
+    slots = client.get("/api/slots").get_json()
+    assert len(slots) == 16
+    assert sum(1 for slot in slots if slot["occupied"]) == 9
+    assert any(slot["reserved"] and not slot["occupied"] for slot in slots)
+    assert any(slot["watchlist_tag"] == "Alert" for slot in slots)
+
+    events = client.get("/api/events?limit=50").get_json()["events"]
+    assert len(events) >= 10
+    assert any(event["needs_review"] for event in events)
+
+    history = client.get("/api/history?limit=50").get_json()
+    assert history["total"] >= 10
+
+
+def test_wizard_replaces_geometry_and_validates_input(client):
+    bad_payloads = [
+        {"zones": []},
+        {"zones": [{"name": "", "tiers": {"small": 2}}]},
+        {"zones": [{"name": "Empty", "tiers": {"small": 0}}]},
+        {"zones": [{"name": "Odd", "layout_type": "honeycomb", "tiers": {"small": 2}}]},
+        {"zones": [{"name": "Tz", "tiers": {"small": 2}}], "timezone": "Mars/Olympus"},
+    ]
+    for payload in bad_payloads:
+        response = client.post("/api/setup/wizard", json=payload)
+        assert response.status_code == 400, payload
+        assert response.get_json()["message"]
+
+    ok = client.post(
+        "/api/setup/wizard",
+        json={
+            "lot_name": "Two Deck",
+            "timezone": "Asia/Kolkata",
+            "zones": [
+                {"name": "Ground", "layout_type": "dual_row", "gate_type": "separate",
+                 "tiers": {"large": 2, "medium": 2, "small": 2, "ev": 0}},
+                {"name": "Roof", "layout_type": "perimeter", "gate_type": "combined",
+                 "tiers": {"large": 0, "medium": 1, "small": 1, "ev": 2}},
+            ],
+        },
+    )
+    assert ok.status_code == 200, ok.get_json()
+
+    lot = client.get("/api/lot").get_json()
+    assert lot["total_slots"] == 10
+    labels = [bay["label"] for bay in lot["bays"]]
+    assert labels == ["G01", "G02", "G03", "G04", "G05", "G06", "R01", "R02", "R03", "R04"]
+    assert lot["tier_counts"]["ev"] == 2
+
+
+def test_manual_entry_parks_into_a_chosen_bay(client):
+    client.post("/api/setup/demo")
+    zone_id = client.get("/api/zones").get_json()["zones"][0]["id"]
+    layout = client.get(f"/api/zones/{zone_id}/layout").get_json()
+    vacant = next(bay for bay in layout["bays"] if bay["status"] == "vacant")
+
+    parked = client.post(
+        "/api/book",
+        json={
+            "vehicle": "KA09ZZ4321",
+            "slot": vacant["bay_id"],
+            "vehicle_type": "suv",
+            "attendant_id": "ATT-07",
+        },
+    )
+    assert parked.status_code == 200, parked.get_json()
+    assert parked.get_json()["slot_number"] == vacant["bay_id"]
+
+    slots = client.get("/api/slots").get_json()
+    filled = next(slot for slot in slots if slot["id"] == vacant["bay_id"])
+    assert filled["occupied"] is True
+    assert filled["vehicle"] == "KA09ZZ4321"
+
+    # The same bay cannot be double-booked, and a bay that does not exist is rejected.
+    again = client.post("/api/book", json={"vehicle": "KA10YY1111", "slot": vacant["bay_id"]})
+    assert again.status_code == 409
+    ghost = client.post("/api/book", json={"vehicle": "KA10YY2222", "slot": 999})
+    assert ghost.status_code == 400
+
+    audit = client.get("/api/audit?limit=5").get_json()
+    actions = [entry.get("action") for entry in audit.get("entries", [])]
+    assert "manual_entry" in actions
+
+
+def test_reset_leaves_site_unconfigured_and_redirects_home(client):
+    client.post("/api/setup/demo")
+    assert client.get("/api/setup/status").get_json()["configured"] is True
+
+    reset = client.post("/api/setup/reset")
+    assert reset.status_code == 200
+
+    status = client.get("/api/setup/status").get_json()
+    assert status["configured"] is False
+    assert status["bays"] == 0
+
+    redirect = client.get("/")
+    assert redirect.status_code == 302
+    assert redirect.headers["Location"].endswith("/setup")
+
+    # /setup itself must stay reachable on an unconfigured site.
+    assert client.get("/setup").status_code == 200
+
+
+def test_hardware_testers_refuse_the_server_itself(client):
+    camera = client.post("/api/hardware/test/camera", json={"url": "http://127.0.0.1:8000/snapshot.jpg"})
+    assert camera.status_code == 400
+    assert "server" in camera.get_json()["message"].lower()
+
+    relay = client.post("/api/hardware/test/relay", json={"url": "http://localhost:8000/relay"})
+    assert relay.status_code == 400
+
+    missing = client.post("/api/hardware/test/camera", json={})
+    assert missing.status_code == 400
+
+def test_lpr_camera_can_push_a_plate_without_an_image(client):
+    client.post("/api/setup/demo")
+
+    pushed = client.post(
+        "/api/scan",
+        json={"plate": "ka 01 ab 9999", "phase": "entry", "confidence": 0.93, "category": "suv"},
+    )
+    assert pushed.status_code == 200, pushed.get_json()
+    body = pushed.get_json()
+    assert body.get("phase") == "entry"
+    assert body.get("plate") == "KA01AB9999"
+
+    slots = client.get("/api/slots").get_json()
+    assert any(slot["vehicle"] == "KA01AB9999" for slot in slots)
+
+    events = client.get("/api/events?limit=5").get_json()["events"]
+    newest = events[0]
+    assert newest["plate_normalized"] == "KA01AB9999"
+    assert newest["needs_review"] is False
+
+    # A low-confidence push still lands, but queued for a human.
+    low = client.post(
+        "/api/scan",
+        json={"plate": "MH02CD1234", "phase": "entry", "confidence": 0.51},
+    )
+    assert low.status_code == 200
+    queued = client.get("/api/events?review=1&limit=10").get_json()["events"]
+    assert any(event["plate_normalized"] == "MH02CD1234" for event in queued)
+
+    # Garbage plates are refused before anything is written.
+    refused = client.post("/api/scan", json={"plate": "!!", "phase": "entry"})
+    assert refused.status_code == 400

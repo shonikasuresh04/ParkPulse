@@ -30,7 +30,11 @@ export function el(tag, props = {}, children = []) {
     }
   }
 
-  if (style) Object.assign(node.style, style);
+  if (typeof style === "string" && style) {
+    node.style.cssText = style;
+  } else if (style) {
+    Object.assign(node.style, style);
+  }
 
   if (on) {
     for (const [event, handler] of Object.entries(on)) {

@@ -7,19 +7,28 @@
     <meta name="description" content="ParkPulse — live bay occupancy, gate OCR review and demand analytics for Lot A.">
     <title>{{ title }} · ParkPulse</title>
 
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link
-        rel="stylesheet"
-        href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap"
-    >
-
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/fonts.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/tokens.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/base.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/layout.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/components.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/views.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/console.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/map.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/setup.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/controls.css') }}">
+    <link rel="modulepreload" href="{{ url_for('static', filename='js/main.js') }}">
+    <link rel="modulepreload" href="{{ url_for('static', filename='js/api.js') }}">
+    <link rel="modulepreload" href="{{ url_for('static', filename='js/live.js') }}">
+    <link rel="modulepreload" href="{{ url_for('static', filename='js/dom.js') }}">
+    <link rel="modulepreload" href="{{ url_for('static', filename='js/format.js') }}">
+    <link rel="modulepreload" href="{{ url_for('static', filename='js/views/overview.js') }}">
+    <link rel="modulepreload" href="{{ url_for('static', filename='js/components/lot-map.js') }}">
+    <link rel="modulepreload" href="{{ url_for('static', filename='js/components/checkin-dialog.js') }}">
+    <link rel="modulepreload" href="{{ url_for('static', filename='js/components/event-feed.js') }}">
+    <link rel="modulepreload" href="{{ url_for('static', filename='js/components/kpi-tile.js') }}">
+    <link rel="modulepreload" href="{{ url_for('static', filename='js/components/dialog.js') }}">
+    <link rel="modulepreload" href="{{ url_for('static', filename='js/components/toast.js') }}">
 </head>
 
 <body data-view="{{ view }}" data-density="comfortable">
@@ -65,6 +74,20 @@
                {% if view == 'analytics' %}aria-current="page"{% endif %}>
                 <span class="nav__index">04</span>
                 Analytics
+            </a>
+
+            <span class="label nav__label nav__label--section">Site</span>
+
+            <a class="nav__link" href="/setup" data-nav="setup"
+               {% if view == 'setup' %}aria-current="page"{% endif %}>
+                <span class="nav__index">05</span>
+                Zones &amp; setup
+            </a>
+
+            <a class="nav__link" href="/hardware" data-nav="hardware"
+               {% if view == 'hardware' %}aria-current="page"{% endif %}>
+                <span class="nav__index">06</span>
+                Hardware
             </a>
         </nav>
 
@@ -139,13 +162,13 @@
                         <h1 id="overviewTitle">The <em>whole lot</em>, at a glance</h1>
                     </div>
                     <p class="view-head__lede" id="overviewLede">
-                        Bay telemetry on the left, the gate stream on the right. Nothing here is
-                        decorative: every tile is a bay you can act on.
+                        The floor plan in the middle, the gate stream on the right. Tap a vacant
+                        bay to park a car, an occupied one to release or move it.
                     </p>
                     <div class="view-head__aside">
+                        <span class="hotkey-hint"><kbd>N</kbd> manual entry</span>
                         <span class="hotkey-hint"><kbd>1</kbd>–<kbd>9</kbd> inspect</span>
                         <span class="hotkey-hint"><kbd>S</kbd> scan</span>
-                        <span class="hotkey-hint"><kbd>M</kbd> move bay</span>
                         <span class="hotkey-hint"><kbd>/</kbd> search</span>
                     </div>
                 </header>
@@ -153,13 +176,25 @@
                 <div class="kpis" id="overviewKpis" aria-label="Live lot metrics"></div>
 
                 <div class="hub">
-                    <section class="hub__floor" aria-label="Bay grid">
-                        <div class="hub__bar">
-                            <h2 class="hub__title">Bays</h2>
-                            <div class="legend" id="tierLegend" aria-hidden="true"></div>
+                    <section class="hub__floor" aria-label="Live floor plan">
+                        <div class="floor__bar">
+                            <div class="zone-tabs" id="zoneTabs" role="tablist" aria-label="Zones"></div>
+                            <div class="floor__tools">
+                                <input class="input floor__search" id="baySearch" type="search"
+                                       placeholder="Find a plate or bay" autocomplete="off"
+                                       spellcheck="false" aria-label="Filter bays by plate or number">
+                                <button class="btn btn--accent btn--sm" type="button" id="manualEntryBtn">
+                                    + Manual vehicle entry <kbd>N</kbd>
+                                </button>
+                            </div>
                         </div>
-                        <div class="bay-grid" id="bayGrid" role="group" aria-label="Parking bays"></div>
-                        <p class="hub__note" id="bayNote">Loading bay telemetry…</p>
+
+                        <div class="lot-map" id="lotMap" aria-label="Zone floor plan"></div>
+
+                        <div class="floor__foot">
+                            <div class="legend" id="tierLegend" aria-hidden="true"></div>
+                            <p class="hub__note" id="bayNote" aria-live="polite"></p>
+                        </div>
                     </section>
 
                     <div class="hub__stream" id="overviewFeed"></div>
@@ -253,6 +288,44 @@
                         <div class="chart-card__body" id="tierChart"></div>
                     </section>
                 </div>
+            </section>
+
+
+            <!-- ================= VIEW 05 — SETUP ================= -->
+            <section class="view" data-view="setup" id="view-setup"
+                     {% if view != 'setup' %}hidden{% endif %}
+                     aria-labelledby="setupTitle">
+                <header class="view-head">
+                    <p class="eyebrow">Site · zero-hardware setup</p>
+                    <div class="view-head__title">
+                        <h1 id="setupTitle">Define the lot <em>you actually have</em></h1>
+                    </div>
+                    <p class="view-head__lede">
+                        Zones, bays and gates — in three steps, with no camera or sensor
+                        anywhere. The demo lot is one click if you would rather look first.
+                    </p>
+                </header>
+
+                <div id="setupRoot" class="setup"></div>
+            </section>
+
+            <!-- ================= VIEW 06 — HARDWARE ================= -->
+            <section class="view" data-view="hardware" id="view-hardware"
+                     {% if view != 'hardware' %}hidden{% endif %}
+                     aria-labelledby="hardwareTitle">
+                <header class="view-head">
+                    <p class="eyebrow">PoE hardware · optional automation</p>
+                    <div class="view-head__title">
+                        <h1 id="hardwareTitle">Camera, relay, <em>prove it here</em></h1>
+                    </div>
+                    <p class="view-head__lede">
+                        The console runs without any of this. When you do plug in PoE gear,
+                        test the camera snapshot and the barrier relay from this page before
+                        a car is waiting at the gate.
+                    </p>
+                </header>
+
+                <div id="hardwareRoot" class="hardware"></div>
             </section>
 
         </main>

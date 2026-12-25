@@ -1,11 +1,15 @@
 /**
- * ParkPulse — Overview: the dual-pane operations hub
+ * ParkPulse — Overview: the live floor plan
  *
- * Left: every bay in the lot, sourced from /api/lot and /api/slots, with the
- * actions an attendant actually needs. Right: the live gate stream. Keyboard
- * first: 1–9 inspect, M move, S scan, / searches plates.
+ * Left: the 2D plan for the selected zone, drawn from /api/zones/<id>/layout.
+ * Right: the live gate stream. Zone tabs switch the plan without a reload.
  *
- * The bay count is whatever the database says. Nothing here hardcodes 12.
+ * The map is the console's primary surface: a tap on a vacant bay parks a car,
+ * a tap on an occupied bay opens release / move / plate actions. Nothing here
+ * needs a camera — with zero hardware the operator drives the whole lot from
+ * this screen.
+ *
+ * Keyboard: 1–9 inspect · N manual entry · M move · S scan · / search.
  */
 
 import { el, clear, errorState, skeletonRows } from "../dom.js";
@@ -13,28 +17,39 @@ import { api } from "../api.js";
 import { live } from "../live.js";
 import { createKpiTile } from "../components/kpi-tile.js";
 import { createEventFeed } from "../components/event-feed.js";
+import { renderLotMap } from "../components/lot-map.js";
 import { openInspector } from "../components/inspector-dialog.js";
+import { openCheckInDialog } from "../components/checkin-dialog.js";
 import { openOverrideDialog } from "../components/override-dialog.js";
 import { openSwapDialog } from "../components/swap-dialog.js";
 import { audio } from "../components/audio.js";
 import { plateDisplay } from "../format.js";
 
-/** @type {{grid: HTMLElement|null, note: HTMLElement|null, kpis: HTMLElement|null, bar: HTMLElement|null, feed: any}} */
-const ui = { grid: null, note: null, kpis: null, bar: null, feed: null };
+const ZONE_KEY = "parkpulse.zone";
 
+/** @type {{map: HTMLElement|null, tabs: HTMLElement|null, note: HTMLElement|null,
+ *          kpis: HTMLElement|null, feed: any, search: HTMLInputElement|null}} */
+const ui = { map: null, tabs: null, note: null, kpis: null, feed: null, search: null };
+
+/** Zone rollups, lot-wide bay states, and the plan currently on screen. */
+let zones = [];
+/** @type {any} */
+let layout = null;
 /** @type {any[]} */
 let bays = [];
 let lot = null;
-let selected = null;
+let activeZoneId = /** @type {number|null} */ (null);
+let selected = /** @type {number|null} */ (null);
 let loading = false;
+let searchTerm = "";
+let searchTimer = 0;
+
 /** Plates the operator has dismissed this session. @type {Set<string>} */
 const acknowledged = new Set();
 /** Plates that have already sounded the alert tone. @type {Set<string>} */
 const announced = new Set();
 /** The single live banner, reused instead of appended to. @type {HTMLElement|null} */
 let alertBanner = null;
-/** @type {string[]} */
-let tiles = [];
 
 /** @param {number|null|undefined} minutes */
 function duration(minutes) {
@@ -45,246 +60,222 @@ function duration(minutes) {
   return rest === 0 ? `${hours}h` : `${hours}h ${String(rest).padStart(2, "0")}m`;
 }
 
-/** @param {string} placeholder */
-function searchField(placeholder) {
-  const input = el("input", {
-    className: "input data-table__search",
-    attrs: {
-      type: "search",
-      id: "baySearch",
-      placeholder,
-      "aria-label": "Filter bays by plate",
-      autocomplete: "off",
-      spellcheck: "false",
-    },
-    on: {
-      input: () => applyFilter(input.value),
-      keydown: (event) => {
-        if (/** @type {KeyboardEvent} */ (event).key === "Escape") {
-          input.value = "";
-          applyFilter("");
-          input.blur();
-        }
-      },
-    },
-  });
-  return input;
+function currentZone() {
+  return zones.find((zone) => zone.id === activeZoneId) || zones[0] || null;
 }
 
-function applyFilter(query) {
-  const needle = query.trim().toUpperCase().replace(/\s+/g, "");
-  const matching = bays.filter((bay) => {
-    if (!needle) return true;
-    const plate = String(bay.vehicle || "").toUpperCase();
-    const label = String(bay.label || "").toUpperCase();
-    return plate.includes(needle) || label.includes(needle);
-  });
+/* --- Zone tabs -------------------------------------------------------- */
 
-  renderGrid(matching);
-  if (ui.note) {
-    ui.note.textContent = needle
-      ? `${matching.length} of ${bays.length} bays match “${query.trim()}”`
-      : summaryLine();
+function renderTabs() {
+  if (!ui.tabs) return;
+  clear(ui.tabs);
+
+  for (const zone of zones) {
+    const label = `${zone.name} (${zone.occupied}/${zone.bay_count})`;
+    ui.tabs.append(
+      el("button", {
+        className: `zone-tab${zone.id === activeZoneId ? " is-active" : ""}`,
+        attrs: {
+          type: "button",
+          role: "tab",
+          "aria-selected": zone.id === activeZoneId ? "true" : "false",
+          title: `${zone.bay_count} bays · ${zone.available} free`,
+        },
+        dataset: { zone: String(zone.id) },
+        on: {
+          click: () => {
+            if (zone.id === activeZoneId) return;
+            void loadZone(zone.id);
+          },
+        },
+      }, [
+        el("span", { className: "zone-tab__name", textContent: zone.name }),
+        el("span", {
+          className: "zone-tab__count",
+          textContent: `${zone.occupied}/${zone.bay_count}`,
+        }),
+      ]),
+    );
+  }
+
+  const setupLink = el("a", {
+    className: "zone-tab zone-tab--ghost",
+    attrs: { href: "/setup", title: "Add or edit zones" },
+    textContent: "+ Zone",
+  });
+  ui.tabs.append(setupLink);
+}
+
+/* --- The plan --------------------------------------------------------- */
+
+function mapSkeleton() {
+  if (!ui.map) return;
+  clear(ui.map);
+  ui.map.append(el("div", { className: "plan-skeleton" }, [skeletonRows(3, "skeleton--bay")]));
+}
+
+function renderMap() {
+  if (!ui.map || !layout) return;
+  clear(ui.map);
+  ui.map.append(
+    renderLotMap(
+      { plan: layout.plan, bays: layout.bays, haystack: searchTerm },
+      { onBay: openBay },
+    ),
+  );
+}
+
+/** @param {any} bay cell from the plan */
+function openBay(bay) {
+  const state = bay.status || (bay.occupied ? "occupied" : bay.reserved ? "reserved" : "vacant");
+  const full = bays.find((candidate) => candidate.id === bay.bay_id) || null;
+  selected = bay.bay_id;
+
+  if (state === "vacant") {
+    const free = (layout?.bays || []).filter((cell) => (cell.status || "vacant") === "vacant");
+    openCheckInDialog({
+      bays: free,
+      zoneName: currentZone()?.name || "",
+      slot: bay.bay_id,
+      onDone: refresh,
+    });
+    return;
+  }
+
+  const target = full || {
+    id: bay.bay_id,
+    label: bay.label,
+    tier: bay.tier,
+    occupied: state === "occupied",
+    reserved: state === "reserved",
+    vehicle: bay.vehicle,
+    occupied_for_minutes: bay.occupied_for_minutes,
+    reservation: bay.reservation,
+    watchlist_tag: bay.watchlist_tag,
+    source: state === "occupied" ? "Immediate Booking" : "Reservation hold",
+    vehicle_type: bay.vehicle_type,
+  };
+
+  openInspector({ bay: target, bays, onChanged: refresh });
+}
+
+/* --- Data ------------------------------------------------------------- */
+
+/** @param {number} zoneId */
+async function loadZone(zoneId) {
+  if (!zones.length) return;
+  const target = zones.find((zone) => zone.id === zoneId) || zones[0];
+  activeZoneId = target.id;
+  try {
+    window.localStorage.setItem(ZONE_KEY, String(target.id));
+  } catch {
+    /* private mode — tabs still work */
+  }
+
+  renderTabs();
+  mapSkeleton();
+
+  try {
+    layout = await api.zoneLayout(target.id);
+    renderMap();
+    renderNote();
+    applySearch();
+  } catch (error) {
+    layout = null;
+    if (ui.map) {
+      clear(ui.map);
+      ui.map.append(
+        errorState({
+          title: "Floor plan unavailable",
+          body: error instanceof Error ? error.message : "Unknown error",
+          onRetry: () => void loadZone(activeZoneId ?? target.id),
+        }),
+      );
+    }
   }
 }
 
-function summaryLine() {
-  const occupied = bays.filter((bay) => bay.occupied).length;
-  const total = bays.length;
-  const tierText = lot
-    ? Object.entries(lot.tier_counts || {})
-        .map(([tier, count]) => `${count} ${tier}`)
-        .join(" · ")
-    : "";
-  return `${occupied}/${total} occupied · ${tierText}`;
+function renderNote() {
+  if (!ui.note) return;
+  const zone = currentZone();
+  if (!zone) {
+    ui.note.textContent = "No zones configured yet — open Zones & setup.";
+    return;
+  }
+  const held = zone.reserved ? ` · ${zone.reserved} held` : "";
+  ui.note.textContent = `${zone.name} · ${zone.occupied}/${zone.bay_count} occupied${held} · ${zone.available} free`;
 }
 
-function tileFor(bay) {
-  const label = bay.label || `P${String(bay.id).padStart(2, "0")}`;
-  const tag = bay.watchlist_tag;
+/** @returns {Promise<void>} */
+export async function refresh() {
+  if (loading) return;
+  loading = true;
 
-  const tile = el("article", {
-    className: [
-      "bay",
-      bay.occupied ? "bay--occupied" : "",
-      bay.reserved && !bay.occupied ? "bay--reserved" : "",
-      `bay--${bay.tier}`,
-      tag === "Alert" ? "bay--alert" : "",
-      selected === bay.id ? "is-selected" : "",
-    ].filter(Boolean).join(" "),
-    dataset: { bay: String(bay.id) },
-    attrs: {
-      role: "button",
-      tabindex: "0",
-      draggable: bay.occupied ? "true" : "false",
-      "aria-label": `${label}, ${bay.tier} bay, ${bay.occupied ? `occupied by ${plateDisplay(bay.vehicle)}` : bay.reserved ? "reserved" : "vacant"}`,
-    },
-    on: {
-      click: (event) => {
-        const target = /** @type {HTMLElement} */ (event.target);
-        if (target.closest(".bay__actions")) return;
-        select(bay);
-      },
-      keydown: (event) => {
-        const keyboard = /** @type {KeyboardEvent} */ (event);
-        if (keyboard.key === "Enter" || keyboard.key === " ") {
-          keyboard.preventDefault();
-          select(bay);
-        }
-      },
-      dragstart: (event) => {
-        if (!bay.occupied) return;
-        /** @type {DragEvent} */ (event).dataTransfer?.setData("text/plain", String(bay.id));
-        select(bay);
-      },
-      dragover: (event) => {
-        if (!bay.occupied) {
-          event.preventDefault();
-          tile.classList.add("is-drop-target");
-        }
-      },
-      dragleave: () => tile.classList.remove("is-drop-target"),
-      drop: (event) => {
-        event.preventDefault();
-        tile.classList.remove("is-drop-target");
-        const sourceId = Number(event.dataTransfer?.getData("text/plain"));
-        if (!sourceId || sourceId === bay.id) return;
-        const source = bays.find((candidate) => candidate.id === sourceId);
-        if (source) openSwapDialog({ bay: source, bays, onDone: refresh });
-      },
-    },
-  });
+  try {
+    const [lotData, slotData, zoneData] = await Promise.all([
+      api.lot(),
+      api.slots(),
+      api.zones(),
+    ]);
+    lot = lotData;
+    bays = slotData;
+    zones = zoneData.zones || [];
 
-  tile.append(
-    el("div", { className: "bay__head" }, [
-      el("span", { className: "bay__id", textContent: label }),
-      el("span", { className: "bay__tier", textContent: bay.tier.charAt(0).toUpperCase(), attrs: { title: `${bay.tier} bay` } }),
-    ]),
-    el("span", {
-      className: bay.occupied ? "bay__plate" : "bay__plate bay__plate--vacant",
-      textContent: bay.occupied ? plateDisplay(bay.vehicle) : "Vacant",
-    }),
-    el("div", { className: "bay__meta" }, [
-      bay.occupied && bay.occupied_for_minutes !== null
-        ? el("span", { className: "bay__duration", textContent: duration(bay.occupied_for_minutes) })
-        : "",
-      bay.reserved && !bay.occupied
-        ? el("span", { className: "bay__duration", textContent: "reserved" })
-        : "",
-      tag
-        ? el("span", {
-            className: `bay__tag ${tag === "Alert" ? "bay__tag--alert" : "bay__tag--vip"}`,
-            textContent: tag,
-          })
-        : "",
-    ]),
-    el("div", { className: "bay__actions" }, [
-      bay.occupied
-        ? el("button", {
-            className: "bay__action",
-            attrs: { type: "button", "aria-label": `Move vehicle from ${label}` },
-            textContent: "Move",
-            on: {
-              click: (event) => {
-                event.stopPropagation();
-                openSwapDialog({ bay, bays, onDone: refresh });
-              },
-            },
-          })
-        : el("button", {
-            className: "bay__action",
-            attrs: { type: "button", "aria-label": `Assign a plate to ${label}` },
-            textContent: "Assign",
-            on: {
-              click: (event) => {
-                event.stopPropagation();
-                openOverrideDialog({ mode: "bay", bay, action: "assign", onDone: refresh });
-              },
+    const brandMeta = document.getElementById("brandMeta");
+    if (brandMeta) brandMeta.textContent = `${lot.name} · ${lot.total_slots} bays`;
+
+    const availNode = document.getElementById("navAvailCount");
+    if (availNode) {
+      const free = bays.filter((bay) => !bay.occupied).length;
+      availNode.textContent = String(free);
+    }
+
+    renderKpis();
+    checkAlerts();
+
+    if (!zones.length) {
+      if (ui.tabs) clear(ui.tabs);
+      if (ui.map) {
+        clear(ui.map);
+        ui.map.append(
+          errorState({
+            title: "This lot has no zones yet",
+            body: "Define zones and bays, or load the demo lot in one click.",
+            onRetry: () => {
+              window.location.href = "/setup";
             },
           }),
-      bay.occupied
-        ? el("button", {
-            className: "bay__action",
-            attrs: { type: "button", "aria-label": `Release ${label}` },
-            textContent: "Release",
-            on: {
-              click: async (event) => {
-                event.stopPropagation();
-                const { ensureAttendant } = await import("../components/attendant-prompt.js");
-                const attendant = await ensureAttendant();
-                if (!attendant) return;
-                try {
-                  await api.overrideBay(bay.id, {
-                    action: "release",
-                    attendant_id: attendant,
-                    reason: "Manual Entry",
-                    notes: "Released from the bay grid",
-                  });
-                  const { toast } = await import("../components/toast.js");
-                  toast(`Bay ${label} released.`, { hint: "Audited" });
-                  void refresh();
-                } catch (error) {
-                  const { toast } = await import("../components/toast.js");
-                  toast(error instanceof Error ? error.message : "Could not release.", {
-                    type: "error",
-                  });
-                }
-              },
-            },
-          })
-        : "",
-      el("button", {
-        className: "bay__action",
-        attrs: { type: "button", "aria-label": `Inspect ${label}` },
-        textContent: "Inspect",
-        on: {
-          click: (event) => {
-            event.stopPropagation();
-            openInspector({ bay, bays, onChanged: refresh });
-          },
-        },
-      }),
-      el("button", {
-        className: "bay__action",
-        attrs: { type: "button", "aria-label": `Override plate in ${label}` },
-        textContent: "Plate",
-        on: {
-          click: (event) => {
-            event.stopPropagation();
-            openOverrideDialog({
-              mode: "bay",
-              bay,
-              action: bay.occupied ? "reassign" : "assign",
-              onDone: refresh,
-            });
-          },
-        },
-      }),
-    ]),
-  );
+        );
+      }
+      return;
+    }
 
-  return tile;
-}
+    if (activeZoneId === null) {
+      let remembered = 0;
+      try {
+        remembered = Number(window.localStorage.getItem(ZONE_KEY) || 0);
+      } catch {
+        remembered = 0;
+      }
+      activeZoneId = zones.some((zone) => zone.id === remembered) ? remembered : zones[0].id;
+    }
 
-function select(bay) {
-  selected = bay.id;
-  document.querySelectorAll(".bay").forEach((node) => node.classList.remove("is-selected"));
-  const node = document.querySelector(`.bay[data-bay="${bay.id}"]`);
-  if (node) node.classList.add("is-selected");
-  openInspector({ bay, bays, onChanged: refresh });
-}
-
-function renderGrid(list = bays) {
-  if (!ui.grid) return;
-  clear(ui.grid);
-  tiles = list.map((bay) => String(bay.id));
-
-  for (const bay of list) ui.grid.append(tileFor(bay));
-
-  if (!list.length) {
-    ui.grid.append(
-      el("p", { className: "state__body", textContent: "No bays match that search." }),
-    );
+    await loadZone(activeZoneId);
+    closeGateLoop();
+  } catch (error) {
+    if (ui.map) {
+      clear(ui.map);
+      ui.map.append(
+        errorState({
+          title: "Could not load the floor plan",
+          body: error instanceof Error ? error.message : "Unknown error",
+          onRetry: refresh,
+        }),
+      );
+    }
+    if (ui.note) ui.note.textContent = "Offline — retrying when the service answers.";
+  } finally {
+    loading = false;
   }
 }
 
@@ -301,10 +292,25 @@ function renderKpis() {
   const alerts = bays.filter((bay) => bay.watchlist_tag === "Alert").length;
 
   const cards = [
-    { label: "Occupancy", value: total ? Math.round((occupied / total) * 100) : 0, unit: "%", detail: `${occupied} of ${total} bays`, tone: "accent" },
-    { label: "Available", value: Math.max(0, total - occupied - reserved), detail: reserved ? `${reserved} held by reservations` : "no holds" },
+    {
+      label: "Occupancy",
+      value: total ? Math.round((occupied / total) * 100) : 0,
+      unit: "%",
+      detail: `${occupied} of ${total} bays`,
+      tone: "accent",
+    },
+    {
+      label: "Available",
+      value: Math.max(0, total - occupied - reserved),
+      detail: reserved ? `${reserved} held by reservations` : "no holds",
+    },
     { label: "Longest dwell", value: longest ? duration(longest) : "—", detail: "across occupied bays" },
-    { label: "Alerts", value: alerts, detail: alerts ? "plates tagged Alert in the lot" : "none in the lot", tone: alerts ? "accent" : "default" },
+    {
+      label: "Alerts",
+      value: alerts,
+      detail: alerts ? "plates tagged Alert in the lot" : "none in the lot",
+      tone: alerts ? "accent" : "default",
+    },
   ];
 
   clear(ui.kpis);
@@ -321,46 +327,7 @@ function renderKpis() {
   }
 }
 
-/** @returns {Promise<void>} */
-export async function refresh() {
-  if (loading) return;
-  loading = true;
-
-  try {
-    const [lotData, slotData] = await Promise.all([api.lot(), api.slots()]);
-    lot = lotData;
-    bays = slotData;
-
-    const brandMeta = document.getElementById("brandMeta");
-    if (brandMeta) brandMeta.textContent = `${lot.name} · ${lot.total_slots} bays`;
-
-    const availNode = document.getElementById("navAvailCount");
-    if (availNode) {
-      const free = bays.filter((bay) => !bay.occupied).length;
-      availNode.textContent = String(free);
-    }
-
-    renderGrid();
-    renderKpis();
-    if (ui.note) ui.note.textContent = summaryLine();
-
-    checkAlerts();
-    closeGateLoop();
-  } catch (error) {
-    if (ui.grid) {
-      clear(ui.grid);
-      ui.grid.append(
-        errorState({
-          title: "Bay telemetry unavailable",
-          body: error instanceof Error ? error.message : "Unknown error",
-          onRetry: refresh,
-        }),
-      );
-    }
-  } finally {
-    loading = false;
-  }
-}
+/* --- Alerts ----------------------------------------------------------- */
 
 /** Alerts pulse and need one explicit acknowledgement per plate per session. */
 function dismissAlerts() {
@@ -375,8 +342,7 @@ function dismissAlerts() {
 
 /**
  * One banner, one tone per newly-seen Alert plate. Refreshes happen on every
- * gate event and every 30 s, so this must be idempotent: without dedupe the
- * panel stacks banners and replays the siren indefinitely.
+ * gate event and every 30 s, so this must be idempotent.
  */
 function checkAlerts() {
   const alerts = bays.filter(
@@ -415,8 +381,13 @@ function checkAlerts() {
   const text = alertBanner.querySelector("span");
   if (text && text.textContent !== label) text.textContent = label;
 
-  if (!alertBanner.isConnected && ui.grid) ui.grid.before(alertBanner);
+  // The banner must sit outside .hub: that element is a two-column grid, and a
+  // third child would shift the floor plan into the stream's column.
+  const host = document.querySelector(".hub");
+  if (!alertBanner.isConnected && host) host.before(alertBanner);
 }
+
+/* --- Gate stream ------------------------------------------------------ */
 
 function closeGateLoop() {
   if (ui.feed) return;
@@ -432,39 +403,81 @@ function closeGateLoop() {
   if (host) host.append(ui.feed.element);
 }
 
+/* --- Search ----------------------------------------------------------- */
+
+function applySearch() {
+  if (!layout) return;
+  renderMap();
+  if (!ui.note) return;
+
+  const needle = searchTerm.trim();
+  if (!needle) {
+    renderNote();
+    return;
+  }
+
+  const hits = (layout.bays || []).filter(
+    (bay) =>
+      String(bay.label).toUpperCase().includes(needle.toUpperCase().replace(/\s+/g, "")) ||
+      String(bay.vehicle || "").toUpperCase().replace(/\s+/g, "").includes(needle.toUpperCase().replace(/\s+/g, "")),
+  );
+  ui.note.textContent = `${hits.length} of ${(layout.bays || []).length} bays match “${needle}”`;
+}
+
+/* --- Mount ------------------------------------------------------------ */
+
 /** @param {any} _ctx */
 export function mount(_ctx) {
-  ui.grid = document.getElementById("bayGrid");
+  ui.map = document.getElementById("lotMap");
+  ui.tabs = document.getElementById("zoneTabs");
   ui.note = document.getElementById("bayNote");
   ui.kpis = document.getElementById("overviewKpis");
-  ui.bar = document.querySelector(".hub__bar");
+  ui.search = /** @type {HTMLInputElement|null} */ (document.getElementById("baySearch"));
 
-  if (ui.grid) {
-    clear(ui.grid);
-    ui.grid.append(skeletonRows(6));
-  }
-
-  if (ui.bar && !document.getElementById("baySearch")) {
-    ui.bar.append(searchField("Filter bays by plate or number"));
-  }
+  mapSkeleton();
 
   const legend = document.getElementById("tierLegend");
   if (legend) {
     legend.replaceChildren(
-      ...["large", "medium", "small"].map((tier) =>
+      ...[
+        ["occupied", "occupied"],
+        ["vacant", "vacant"],
+        ["reserved", "held"],
+        ["ev", "EV"],
+        ["large", "large"],
+        ["small", "small"],
+      ].map(([tier, label]) =>
         el("span", { className: "legend__item" }, [
           el("span", { className: `legend__swatch legend__swatch--${tier}` }),
-          tier,
+          label,
         ]),
       ),
     );
   }
 
+  if (ui.search) {
+    ui.search.addEventListener("input", () => {
+      searchTerm = ui.search?.value || "";
+      window.clearTimeout(searchTimer);
+      searchTimer = window.setTimeout(applySearch, 120);
+    });
+    ui.search.addEventListener("keydown", (event) => {
+      if (/** @type {KeyboardEvent} */ (event).key === "Escape") {
+        if (!ui.search) return;
+        ui.search.value = "";
+        searchTerm = "";
+        applySearch();
+        ui.search.blur();
+      }
+    });
+  }
+
+  document.getElementById("manualEntryBtn")?.addEventListener("click", () => openManualEntry());
+
   live.subscribe((message) => {
     if (message.type === "status") return;
-    // Any gate event can change occupancy; a bay move changes two tiles.
     window.clearTimeout(refreshTimer);
-    refreshTimer = window.setTimeout(() => void refresh(), 120);
+    refreshTimer = window.setTimeout(() => void refresh(), 400);
   });
 
   closeGateLoop();
@@ -476,7 +489,7 @@ let refreshTimer = 0;
 
 /** Focus the plate filter (bound to "/"). */
 export function focusSearch() {
-  const input = /** @type {HTMLInputElement|null} */ (document.getElementById("baySearch"));
+  const input = ui.search ?? /** @type {HTMLInputElement|null} */ (document.getElementById("baySearch"));
   if (input) {
     input.focus();
     input.select();
@@ -485,21 +498,38 @@ export function focusSearch() {
   return false;
 }
 
-/** Inspect bay number N (bound to 1–9). @param {number} index */
+/** Inspect the Nth bay of the current zone (bound to 1–9). @param {number} index */
 export function inspectBay(index) {
-  const bay = bays.find((candidate) => candidate.id === index);
-  if (bay) select(bay);
-  return Boolean(bay);
+  const cells = layout?.bays || [];
+  const cell = cells[index - 1];
+  if (!cell) return false;
+  openBay(cell);
+  return true;
 }
 
 /** 'M' on the selected bay. */
 export function moveSelected() {
   const bay = bays.find((candidate) => candidate.id === selected);
   if (!bay || !bay.occupied) {
-    if (ui.note) ui.note.textContent = "Select an occupied bay first (click a tile or press 1–9).";
+    if (ui.note) {
+      ui.note.textContent = "Select an occupied bay first — tap a bay on the plan or press 1–9.";
+    }
     return false;
   }
   openSwapDialog({ bay, bays, onDone: refresh });
+  return true;
+}
+
+/** "N" / "+ Manual vehicle entry". */
+export function openManualEntry() {
+  const zone = currentZone();
+  const free = (layout?.bays || []).filter((cell) => (cell.status || "vacant") === "vacant");
+  openCheckInDialog({
+    bays: free,
+    zoneName: zone?.name || "",
+    slot: free[0]?.bay_id ?? null,
+    onDone: refresh,
+  });
   return true;
 }
 

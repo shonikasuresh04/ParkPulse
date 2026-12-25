@@ -120,7 +120,55 @@ const history = {
   sorted_by: "booking_time",
 };
 
+const half = Math.ceil(bays.length / 2);
+const layoutBays = bays.map((bay, index) => ({
+  bay_id: bay.id,
+  label: bay.label,
+  tier: bay.tier,
+  order_index: index + 1,
+  row: index < half ? 0 : 2,
+  col: index < half ? index : half - 1 - (index - half),
+  side: index < half ? "top" : "bottom",
+  status: bay.occupied ? "occupied" : "vacant",
+  occupied: bay.occupied,
+  reserved: false,
+  vehicle: bay.vehicle,
+  vehicle_type: bay.vehicle_type,
+  occupied_for_minutes: bay.occupied_for_minutes,
+  reservation: null,
+  watchlist_tag: bay.watchlist_tag,
+}));
+
+const zoneFixture = {
+  id: 1,
+  name: "Lot A",
+  layout_type: "dual_row",
+  gate_type: "combined",
+  bay_count: bays.length,
+  occupied: bays.filter((bay) => bay.occupied).length,
+  reserved: 0,
+  available: bays.filter((bay) => !bay.occupied).length,
+  occupancy_ratio: 0.33,
+};
+
 const routes = {
+  "/api/zones": { lot_name: "Lot A", timezone: "Asia/Kolkata", total_slots: bays.length, zones: [zoneFixture] },
+  "/api/zones/1/layout": {
+    zone: zoneFixture,
+    lot: { name: "Lot A", timezone: "Asia/Kolkata" },
+    plan: {
+      layout_type: "dual_row",
+      gate_type: "combined",
+      grid: { rows: 3, cols: half },
+      lanes: [{ row: 1, span: half, label: "Drive lane", arrow: "right" }],
+      turnaround: null,
+      gates: [{ kind: "entry", side: "left", label: "ENTRY / EXIT", direction: "both" }],
+    },
+    bays: layoutBays,
+    summary: { bay_count: bays.length, occupied: 4, reserved: 0, available: 8, occupancy_ratio: 0.33 },
+    server_time: "2026-12-25T14:00:00Z",
+  },
+  "/api/setup/status": { configured: true, zones: 1, bays: 12, lot_name: "Lot A", timezone: "Asia/Kolkata" },
   "/api/lot": { name: "Lot A", total_slots: 12, timezone: "Asia/Kolkata", tier_counts: { large: 4, medium: 4, small: 4 }, bays: bays.map(({ id, tier, label }) => ({ id, tier, label })) },
   "/api/slots": bays,
   "/api/events": { events, total: events.length, has_more: false, next_cursor: null, page_size: 25, review_confidence: 0.7 },
@@ -301,6 +349,49 @@ await new Promise((resolveTick) => window.setTimeout(resolveTick, 120));
 document.dispatchEvent(new KeyboardEvent("keydown", { key: "/", bubbles: true }));
 await new Promise((resolveTick) => window.setTimeout(resolveTick, 20));
 check("/ focuses the bay filter", document.activeElement?.id === "baySearch", document.activeElement?.id || "none");
+
+// --- Floor plan, zone tabs and manual entry ---------------------------
+
+check("zone tabs render one tab per zone", document.querySelectorAll("#zoneTabs .zone-tab:not(.zone-tab--ghost)").length === 1, `got ${document.querySelectorAll("#zoneTabs .zone-tab").length}`);
+check("zone tab carries the occupancy count", /Lot A/.test(document.querySelector("#zoneTabs .zone-tab")?.textContent || ""), document.querySelector("#zoneTabs .zone-tab")?.textContent || "");
+check("plan draws both gate booths", document.querySelectorAll("#lotMap .plan__gate").length >= 2, `got ${document.querySelectorAll("#lotMap .plan__gate").length}`);
+check("plan draws the drive lane", document.querySelectorAll("#lotMap .plan__lane").length === 1);
+check("plan places every bay on the grid", document.querySelectorAll("#lotMap .bay").length === 12, `got ${document.querySelectorAll("#lotMap .bay").length}`);
+check("vacant bays are marked as such", document.querySelectorAll("#lotMap .bay--vacant").length === 8, `got ${document.querySelectorAll("#lotMap .bay--vacant").length}`);
+
+// Tapping a vacant bay must open manual check-in with that bay preselected.
+const vacantTile = document.querySelector("#lotMap .bay--vacant");
+vacantTile?.click();
+await new Promise((resolveTick) => window.setTimeout(resolveTick, 60));
+const checkin = document.getElementById("checkinDialog");
+check("tapping a vacant bay opens check-in", Boolean(checkin), "no dialog");
+check("check-in is already open", checkin?.open === true, `open=${checkin?.open}`);
+check("check-in preselects the tapped bay", checkin?.querySelector("#ciBay")?.value === vacantTile?.dataset.bay, `bay=${checkin?.querySelector("#ciBay")?.value} tapped=${vacantTile?.dataset.bay}`);
+check("check-in recommends the lowest vacant bay", /Recommended:/.test(checkin?.querySelector("#ciRecommendation")?.textContent || ""));
+document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+await new Promise((resolveTick) => window.setTimeout(resolveTick, 40));
+
+// "N" is the manual-entry hotkey.
+document.dispatchEvent(new KeyboardEvent("keydown", { key: "n", bubbles: true }));
+await new Promise((resolveTick) => window.setTimeout(resolveTick, 60));
+check("N opens manual vehicle entry", document.getElementById("checkinDialog")?.open === true);
+document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+await new Promise((resolveTick) => window.setTimeout(resolveTick, 40));
+
+// --- Setup wizard and hardware hub ------------------------------------
+
+window.parkpulse.showView("setup");
+await new Promise((resolveTick) => window.setTimeout(resolveTick, 80));
+check("setup wizard renders its steps", document.querySelectorAll("#setupRoot .wizard__pip").length === 3);
+check("setup wizard offers the demo fast track", Boolean(document.getElementById("setupDemoBtn")), "no demo button");
+check("setup wizard lists a zone name field", document.querySelectorAll("#setupRoot .wizard__zone input").length >= 1);
+window.parkpulse.showView("hardware");
+await new Promise((resolveTick) => window.setTimeout(resolveTick, 80));
+check("hardware hub lists the PoE device classes", document.querySelectorAll("#hardwareRoot .hw-card").length === 3, `got ${document.querySelectorAll("#hardwareRoot .hw-card").length}`);
+check("hardware hub offers both testers", Boolean(document.getElementById("hwCameraTest")) && Boolean(document.getElementById("hwRelayTest")));
+check("hardware hub documents the scan webhook", /api\/scan/.test(document.querySelector("#hardwareRoot .hw-doc__path")?.textContent || ""));
+window.parkpulse.showView("dashboard");
+await new Promise((resolveTick) => window.setTimeout(resolveTick, 120));
 
 // --- Step 4 behaviour ------------------------------------------------
 

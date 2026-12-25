@@ -1,0 +1,592 @@
+/* ==========================================================================
+   ParkPulse — the 2D floor plan
+   The console's primary surface. A bay is a real button: vacant bays park a
+   car, occupied bays open release / move / plate actions.
+   ========================================================================== */
+
+/* --- Floor bar: zone tabs + tools ------------------------------------ */
+.floor__bar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-3);
+}
+
+.floor__tools {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: nowrap;
+  margin-left: auto;
+}
+
+.floor__search {
+  min-width: 13rem;
+  max-width: 18rem;
+}
+
+.floor__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin-top: var(--space-3);
+}
+
+.zone-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+}
+
+.zone-tab {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: var(--hairline) solid var(--rule);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  line-height: 1.1;
+  color: var(--ink-2);
+  cursor: pointer;
+  transition: border-color var(--dur-1) var(--ease), background-color var(--dur-1) var(--ease),
+    color var(--dur-1) var(--ease);
+}
+
+.zone-tab:hover {
+  border-color: var(--rule-strong);
+  color: var(--ink);
+}
+
+.zone-tab.is-active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--on-ink);
+}
+
+.zone-tab:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-offset);
+}
+
+.zone-tab__name {
+  font-weight: 500;
+}
+
+.zone-tab__count {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  opacity: 0.82;
+}
+
+.zone-tab--ghost {
+  border-style: dashed;
+  color: var(--ink-3);
+  text-decoration: none;
+}
+
+/* --- The plan --------------------------------------------------------- */
+.lot-map {
+  position: relative;
+  min-height: 12rem;
+}
+
+.plan {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: stretch;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  background:
+    linear-gradient(180deg, rgba(23, 24, 26, 0.035), transparent 40%),
+    var(--paper-2);
+  border: var(--hairline) solid var(--rule);
+  border-radius: var(--radius-md);
+}
+
+.hub {
+  /* The plan is the hero: give it the room and keep the stream at a fixed
+     reading width instead of letting it eat half the cockpit. */
+  grid-template-columns: minmax(0, 1fr) minmax(20rem, 25rem);
+}
+
+/* The stream column is narrower than the Gate review page, so its rows drop
+   the bay column rather than overflow the panel. */
+.hub__stream .event-row {
+  padding: 0 var(--space-3);
+}
+
+.hub__stream .event-row__main {
+  grid-template-columns: 3rem 1.75rem minmax(0, 1fr) 2.8rem 5.1rem;
+}
+
+.hub__stream .event-row__bay {
+  display: none;
+}
+
+.hub__stream .event-row__decision {
+  font-size: var(--text-2xs);
+}
+
+.hub__stream .event-feed__head,
+.hub__stream .event-feed__meta {
+  flex-wrap: wrap;
+  row-gap: var(--space-1);
+}
+
+@media (max-width: 1180px) {
+  .hub {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.plan__grid {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(var(--cols, 4), minmax(6rem, 1fr));
+  gap: var(--space-2);
+  align-content: start;
+  /* A zone can be wider than the panel: scroll the bays, never clip a plate. */
+  overflow-x: auto;
+  padding-bottom: var(--space-1);
+}
+
+.plan__gates {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-width: 4.5rem;
+}
+
+.plan__gate {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-2) var(--space-2);
+  border: var(--hairline) solid var(--ink);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+  text-align: center;
+  color: var(--ink);
+  line-height: 1.25;
+}
+
+.plan__gate--entry {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.plan__gate--both {
+  border-style: dashed;
+  color: var(--ink-3);
+}
+
+.plan__gate-arrow {
+  font-family: var(--font-mono);
+  color: var(--ink-4);
+  font-size: var(--text-sm);
+}
+
+.plan__lane {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  min-height: 2rem;
+  border-top: 1px dashed var(--rule-strong);
+  border-bottom: 1px dashed var(--rule-strong);
+  background: repeating-linear-gradient(
+    90deg,
+    transparent 0 6px,
+    rgba(23, 24, 26, 0.05) 6px 8px
+  );
+}
+
+.plan__lane-label,
+.plan__lane-arrow {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.plan__lane-arrow {
+  color: var(--accent);
+  letter-spacing: 0.28em;
+}
+
+.plan__turnaround {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 3.5rem;
+  border: 1px dashed var(--rule-strong);
+  border-radius: var(--radius-sm);
+  background: rgba(23, 24, 26, 0.02);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+  color: var(--ink-4);
+}
+
+/* --- Bay tiles -------------------------------------------------------- */
+.bay__plate--state {
+  letter-spacing: var(--tracking-label);
+}
+
+.bay {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--space-1);
+  min-height: 5.25rem;
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  text-align: left;
+  font-family: var(--font-ui);
+  transition: transform var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease),
+    background-color var(--dur-1) var(--ease), opacity var(--dur-1) var(--ease);
+}
+
+.bay:hover {
+  transform: translateY(-1px);
+}
+
+.bay:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-offset);
+}
+
+.bay--vacant {
+  background: #e4dfd3;
+  border: 1px dashed var(--rule-strong);
+  color: var(--ink-2);
+}
+
+.bay--vacant:hover {
+  border-color: var(--ink-3);
+  background: #eae6de;
+}
+
+.bay--occupied {
+  background: var(--ink);
+  border: 1px solid var(--ink);
+  color: var(--on-ink);
+}
+
+.bay--reserved {
+  background: repeating-linear-gradient(
+    45deg,
+    #f2e5cb 0 7px,
+    #e9d9b8 7px 14px
+  );
+  border: 1px solid #c8a25b;
+  color: #4a3a12;
+}
+
+.bay--alert {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.bay.is-dimmed {
+  opacity: 0.34;
+}
+
+.bay__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.bay__id {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.bay__tier {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.35rem;
+  padding: 0 var(--space-1);
+  border: var(--hairline) solid currentColor;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  line-height: 1.35;
+  opacity: 0.8;
+}
+
+.bay__plate {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0;
+  line-height: 1.25;
+  /* Older grid rules clipped plates to one ellipsised line. On the plan a
+     plate wraps instead: a guard needs the whole number, not "KA 05 HJ …". */
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.bay--occupied .bay__plate {
+  color: #fffaf6;
+}
+
+.bay__plate--state {
+  white-space: nowrap;
+  font-weight: 400;
+  font-size: var(--text-sm);
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+  opacity: 0.72;
+}
+
+.bay__meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  min-height: 1.1rem;
+}
+
+.bay__dwell,
+.bay__hold {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-2xs);
+  letter-spacing: 0.02em;
+  opacity: 0.85;
+}
+
+.bay--occupied .bay__dwell {
+  color: #d8d2c4;
+}
+
+.bay__tag {
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.bay__tag--vip {
+  background: var(--rule-strong);
+  color: var(--ink);
+}
+
+.bay__tag--alert {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+/* A stacked alert banner spans the whole operations row. */
+.alert-banner {
+  margin-bottom: var(--space-3);
+}
+
+/* --- Legend + skeletons ---------------------------------------------- */
+.legend {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.legend__item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.legend__swatch {
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 1px;
+  border: var(--hairline) solid var(--rule-strong);
+}
+
+.legend__swatch--occupied {
+  background: var(--ink);
+  border-color: var(--ink);
+}
+
+.legend__swatch--vacant {
+  background: #e4dfd3;
+  border-style: dashed;
+}
+
+.legend__swatch--reserved {
+  background: repeating-linear-gradient(45deg, #f2e5cb 0 2px, #e9d9b8 2px 4px);
+  border-color: #c8a25b;
+}
+
+.legend__swatch--ev {
+  background: #dfe7e2;
+}
+
+.legend__swatch--large {
+  background: #cdc6b6;
+}
+
+.legend__swatch--small {
+  background: #ded8ca;
+}
+
+.plan-skeleton {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: var(--hairline) solid var(--rule);
+  border-radius: var(--radius-md);
+  background: var(--paper-2);
+}
+
+.plan-skeleton .state {
+  display: contents;
+}
+
+.skeleton--bay {
+  display: block;
+  height: 5.25rem;
+  border-radius: var(--radius-sm);
+}
+
+/* --- Narrow screens: the plan scrolls, the page does not -------------- */
+@media (max-width: 860px) {
+  .plan {
+    grid-template-columns: 1fr;
+    padding: var(--space-2);
+  }
+
+  .plan__gates {
+    flex-direction: row;
+    justify-content: flex-start;
+  }
+
+  .plan__gates--right {
+    justify-content: flex-end;
+  }
+
+  .plan__grid {
+    grid-template-columns: repeat(var(--cols, 4), minmax(5rem, 1fr));
+  }
+
+  .floor__bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .floor__search {
+    max-width: none;
+  }
+}
+
+/* --- Phones: the plan comes first ------------------------------------ */
+@media (max-width: 700px) {
+  /* The nav strip is one scrollable row, never a wrapped block of cut labels. */
+  .rail {
+    flex-wrap: nowrap;
+    gap: var(--space-3);
+  }
+
+  .nav {
+    flex: 1 1 auto;
+    min-width: 0;
+    flex-wrap: nowrap;
+  }
+
+  .nav__link {
+    white-space: nowrap;
+  }
+
+  .rail__foot,
+  .view-head__lede,
+  .view-head__aside {
+    display: none;
+  }
+
+  .view-head {
+    margin-bottom: var(--space-3);
+  }
+
+  .view-head__title h1 {
+    font-size: clamp(1.9rem, 8vw, 2.4rem);
+  }
+
+  .kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-2);
+    margin-bottom: var(--space-3);
+  }
+
+  .kpi {
+    padding: var(--space-2) var(--space-3);
+  }
+
+  .kpi__value {
+    font-size: 1.6rem;
+  }
+
+  .floor__bar {
+    gap: var(--space-2);
+  }
+
+  .floor__tools {
+    margin-left: 0;
+    width: 100%;
+  }
+
+  .floor__search {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .zone-tab {
+    padding: var(--space-1) var(--space-2);
+  }
+
+  .bay {
+    min-height: 5rem;
+  }
+
+  .hw-wiring__step {
+    flex: 1 1 100%;
+  }
+}
