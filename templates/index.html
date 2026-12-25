@@ -1,646 +1,266 @@
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ParkPulse | Smart Parking</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <meta name="color-scheme" content="light">
+    <meta name="description" content="ParkPulse — live bay occupancy, gate OCR review and demand analytics for Lot A.">
+    <title>{{ title }} · ParkPulse</title>
+
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link
+        rel="stylesheet"
+        href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap"
+    >
+
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/tokens.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/base.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/layout.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/components.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/views.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/console.css') }}">
 </head>
-<body>
 
-<header class="topbar">
-    <div class="brand">
-        <div class="brand-icon">P</div>
-        <div>
-            <h1>ParkPulse</h1>
-            <span>SMART PARKING SYSTEM</span>
+<body data-view="{{ view }}" data-density="comfortable">
+
+<a class="skip-link" href="#main">Skip to lot content</a>
+
+<div class="shell">
+
+    <!-- ================= RAIL ================= -->
+    <aside class="rail">
+        <a class="brand" href="/" data-nav="dashboard" aria-label="ParkPulse, overview">
+            <span class="brand__mark" aria-hidden="true">P</span>
+            <span>
+                <span class="brand__name">ParkPulse</span>
+                <span class="brand__meta" id="brandMeta">Lot A</span>
+            </span>
+        </a>
+
+        <nav class="nav" aria-label="Primary">
+            <span class="label nav__label">Console</span>
+
+            <a class="nav__link" href="/" data-nav="dashboard"
+               {% if view == 'dashboard' %}aria-current="page"{% endif %}>
+                <span class="nav__index">01</span>
+                Overview
+                <span class="nav__count" id="navAvailCount" aria-hidden="true">—</span>
+            </a>
+
+            <a class="nav__link" href="/events" data-nav="events"
+               {% if view == 'events' %}aria-current="page"{% endif %}>
+                <span class="nav__index">02</span>
+                Gate review
+                <span class="nav__count" id="navReviewCount" aria-hidden="true">—</span>
+            </a>
+
+            <a class="nav__link" href="/history" data-nav="history"
+               {% if view == 'history' %}aria-current="page"{% endif %}>
+                <span class="nav__index">03</span>
+                Ledger
+            </a>
+
+            <a class="nav__link" href="/analytics" data-nav="analytics"
+               {% if view == 'analytics' %}aria-current="page"{% endif %}>
+                <span class="nav__index">04</span>
+                Analytics
+            </a>
+        </nav>
+
+        <div class="rail__foot">
+            <div class="clock">
+                <span class="clock__time" id="clockTime">--:--:--</span>
+                <span class="clock__zone" id="clockZone">LOCAL</span>
+            </div>
+
+            <span class="pulse" data-state="idle" id="railPulse">
+                <span class="pulse__dot" aria-hidden="true"></span>
+                <span id="railPulseText">Connecting</span>
+            </span>
+
+            <p class="rail__note">
+                Gate stream is push (SSE) with a 5&nbsp;s polling fallback.
+                <kbd>?</kbd> for shortcuts.
+            </p>
         </div>
-    </div>
+    </aside>
 
-    <nav class="navigation">
-        <a href="#dashboard" class="active">Dashboard</a>
-        <a href="#parking">Parking</a>
-        <a href="#analytics">Analytics</a>
-        <a href="#history">History</a>
-    </nav>
+    <!-- ================= WORKSPACE ================= -->
+    <div class="workspace">
 
-    <div class="system-status">
-        <span class="status-dot"></span>
-        System Online
-    </div>
-</header>
-
-<main class="container">
-
-    <!-- DASHBOARD -->
-    <section class="view" data-view="dashboard">
-
-        <div class="page-heading">
-            <div>
-                <p class="eyebrow">PARKING OVERVIEW</p>
-                <h2>Dashboard</h2>
-                <p class="subheading">Manage your parking space at a glance.</p>
+        <header class="topbar">
+            <div class="topbar__crumbs">
+                <span id="lotCrumb">Lot A</span>
+                <span aria-hidden="true">/</span>
+                <strong id="crumbView">{{ title }}</strong>
             </div>
 
-            <div class="live-label">
-                <span class="status-dot"></span>
-                Live updates
-            </div>
-        </div>
+            <div class="topbar__actions">
+                <span class="live-indicator" id="liveIndicator" data-state="offline">Connecting</span>
 
-        <!-- DASHBOARD STATISTICS -->
-        <div class="stats">
-
-            <div class="stat-card">
-                <div class="stat-icon total-icon">P</div>
-                <div>
-                    <p>Total Slots</p>
-                    <h3 id="totalSlots">12</h3>
-                </div>
-            </div>
-
-            <div class="stat-card">
-                <div class="stat-icon available-icon">✓</div>
-                <div>
-                    <p>Available</p>
-                    <h3 id="availableSlots">12</h3>
-                </div>
-            </div>
-
-            <div class="stat-card">
-                <div class="stat-icon occupied-icon">↗</div>
-                <div>
-                    <p>Occupied</p>
-                    <h3 id="occupiedSlots">0</h3>
-                </div>
-            </div>
-
-        </div>
-
-        <!-- AI PREDICTION -->
-        <div class="prediction-panel">
-
-            <div class="prediction-left">
-                <div class="prediction-symbol">✦</div>
-
-                <div>
-                    <p class="prediction-tag">MACHINE LEARNING INSIGHT</p>
-                    <h3>Parking Demand Prediction</h3>
-                    <p>Estimated peak parking demand for the day</p>
-                </div>
-            </div>
-
-            <div class="prediction-value">
-                <span id="predictedDemand">--</span>
-                <small>Predicted bookings</small>
-            </div>
-
-            <div class="prediction-value">
-                <span id="demandLevel">--</span>
-                <small>Demand level</small>
-            </div>
-
-        </div>
-
-        <!-- MAIN DASHBOARD GRID -->
-        <div class="dashboard-grid">
-
-            <!-- LEFT: MANAGE BOOKING -->
-            <section class="panel booking-panel">
-
-                <div class="panel-heading">
-                    <div>
-                        <p class="eyebrow">PARKING RESERVATION</p>
-                        <h3>Manage Booking</h3>
-                    </div>
-
-                    <span class="heading-icon">↗</span>
-                </div>
-
-                <form id="reservationForm">
-
-                    <div class="reservation-form-grid">
-
-                        <div class="form-group">
-                            <label for="reservationVehicle">
-                                Vehicle Registration Number
-                            </label>
-
-                            <input
-                                type="text"
-                                id="reservationVehicle"
-                                placeholder="e.g. KA02MN1234"
-                                maxlength="20"
-                                autocomplete="off"
-                                required
-                            >
-                        </div>
-
-                        <div class="form-group">
-                            <label for="reservationDate">Reservation Date</label>
-
-                            <input
-                                type="date"
-                                id="reservationDate"
-                                required
-                            >
-                        </div>
-
-                        <div class="form-group">
-                            <label for="entryTime">Entry Time</label>
-
-                            <input
-                                type="time"
-                                id="entryTime"
-                                required
-                            >
-                        </div>
-
-                        <div class="form-group">
-                            <label for="exitTime">Exit Time</label>
-
-                            <input
-                                type="time"
-                                id="exitTime"
-                                required
-                            >
-                        </div>
-
-                    </div>
-
-                    <button
-                        type="button"
-                        class="primary-button"
-                        id="checkAvailabilityButton"
-                    >
-                        Check Available Slots →
-                    </button>
-
-                </form>
-
-                <div
-                    id="reservationMessage"
-                    class="message"
-                    role="status"
-                    aria-live="polite"
-                ></div>
-
-                <!-- SLOT SELECTION -->
-                <div class="reservation-results">
-
-                    <div class="panel-heading">
-                        <div>
-                            <p class="eyebrow">SLOT SELECTION</p>
-                            <h3>Available Parking Slots</h3>
-                        </div>
-                    </div>
-
-                    <p class="booking-note">
-                        Check availability and select a slot for your chosen date and time.
-                    </p>
-
-                    <div id="reservationSlots" class="reservation-slots">
-                        <p class="loading-text">
-                            Select your date and time, then check availability.
-                        </p>
-                    </div>
-
-                    <button
-                        type="button"
-                        class="primary-button"
-                        id="confirmReservationButton"
-                        disabled
-                    >
-                        Confirm Reservation
-                    </button>
-
-                </div>
-
-                <div class="divider"></div>
-
-                <!-- IMMEDIATE PARKING -->
-                <div class="panel-heading">
-                    <div>
-                        <p class="eyebrow">QUICK ACTION</p>
-                        <h3>Immediate Parking</h3>
-                    </div>
-                </div>
-
-                <form id="bookingForm">
-
-                    <label for="vehicleNumber">
-                        Vehicle Registration Number
-                    </label>
-
-                    <input
-                        type="text"
-                        id="vehicleNumber"
-                        placeholder="e.g. KA02MN1234"
-                        maxlength="20"
-                        autocomplete="off"
-                        required
-                    >
-
-                    <button
-                        type="submit"
-                        class="primary-button"
-                        id="bookButton"
-                    >
-                        <span>＋</span> Book an Immediate Slot
-                    </button>
-
-                </form>
-
-                <button
-                    type="button"
-                    class="cancel-button"
-                    id="cancelButton"
-                >
-                    Cancel Existing Booking
+                <button class="icon-btn" type="button" id="paletteBtn"
+                        aria-label="Open command palette" title="Command palette (Ctrl or Cmd + K)">
+                    <svg viewBox="0 0 16 16" aria-hidden="true">
+                        <path d="M6 2.5a1.8 1.8 0 1 1 1.9 1.8v7.4A1.8 1.8 0 1 1 6 13.5M10 6h2.2M10 10h2.2M3.8 6H6M3.8 10H6"/>
+                    </svg>
                 </button>
 
-                <div
-                    id="message"
-                    class="message"
-                    role="status"
-                    aria-live="polite"
-                ></div>
+                <button class="icon-btn" type="button" id="audioToggle"
+                        aria-label="Mute interface sounds" aria-pressed="false"
+                        title="Sound on">
+                    <svg viewBox="0 0 16 16" aria-hidden="true">
+                        <path d="M3 6.5h2L8 4v8L5 9.5H3zM10.5 6a3 3 0 0 1 0 4M12.3 4.4a5.4 5.4 0 0 1 0 7.2"/>
+                    </svg>
+                </button>
 
-                <div class="booking-note">
-                    <span>ⓘ</span>
-                    Use time-based reservations above to select a specific date and duration.
+                <button class="btn btn--outline btn--sm" type="button" id="handoverBtn">
+                    Shift handover
+                </button>
+
+                <button class="btn btn--accent btn--sm" type="button" id="scanBtn">
+                    <span class="btn__icon" aria-hidden="true">
+                        <svg viewBox="0 0 16 16"><path d="M2 5.5V4a1 1 0 0 1 1-1h1.6M14 5.5V4a1 1 0 0 0-1-1h-1.6M2 10.5V12a1 1 0 0 0 1 1h1.6M14 10.5V12a1 1 0 0 1-1 1h-1.6"/><circle cx="8" cy="8" r="2.2"/></svg>
+                    </span>
+                    Scan gate
+                </button>
+            </div>
+        </header>
+
+        <main id="main">
+
+            <!-- ================= VIEW 01 — OVERVIEW ================= -->
+            <section class="view" data-view="dashboard" id="view-dashboard"
+                     {% if view != 'dashboard' %}hidden{% endif %}
+                     aria-labelledby="overviewTitle">
+                <header class="view-head">
+                    <p class="eyebrow">Lot A · live operations</p>
+                    <div class="view-head__title">
+                        <h1 id="overviewTitle">The <em>whole lot</em>, at a glance</h1>
+                    </div>
+                    <p class="view-head__lede" id="overviewLede">
+                        Bay telemetry on the left, the gate stream on the right. Nothing here is
+                        decorative: every tile is a bay you can act on.
+                    </p>
+                    <div class="view-head__aside">
+                        <span class="hotkey-hint"><kbd>1</kbd>–<kbd>9</kbd> inspect</span>
+                        <span class="hotkey-hint"><kbd>S</kbd> scan</span>
+                        <span class="hotkey-hint"><kbd>M</kbd> move bay</span>
+                        <span class="hotkey-hint"><kbd>/</kbd> search</span>
+                    </div>
+                </header>
+
+                <div class="kpis" id="overviewKpis" aria-label="Live lot metrics"></div>
+
+                <div class="hub">
+                    <section class="hub__floor" aria-label="Bay grid">
+                        <div class="hub__bar">
+                            <h2 class="hub__title">Bays</h2>
+                            <div class="legend" id="tierLegend" aria-hidden="true"></div>
+                        </div>
+                        <div class="bay-grid" id="bayGrid" role="group" aria-label="Parking bays"></div>
+                        <p class="hub__note" id="bayNote">Loading bay telemetry…</p>
+                    </section>
+
+                    <div class="hub__stream" id="overviewFeed"></div>
                 </div>
-
             </section>
 
-            <!-- RIGHT COLUMN -->
-            <div class="dashboard-right-column">
-
-                <!-- PARKING SLOT PREVIEW -->
-                <section class="panel preview-panel">
-
-                    <div class="panel-heading">
-                        <div>
-                            <p class="eyebrow">REAL-TIME STATUS</p>
-                            <h3>Parking Availability</h3>
-                        </div>
-
-                        <a href="#parking" class="text-link" data-goto="parking">
-                            View all →
-                        </a>
+            <!-- ================= VIEW 02 — EVENTS ================= -->
+            <section class="view" data-view="events" id="view-events"
+                     {% if view != 'events' %}hidden{% endif %}
+                     aria-labelledby="eventsTitle">
+                <header class="view-head">
+                    <p class="eyebrow">Gate review</p>
+                    <div class="view-head__title">
+                        <h1 id="eventsTitle">Reads that need a <em>human</em></h1>
                     </div>
-
-                    <div class="slot-legend">
-                        <span>
-                            <i class="legend-dot available-dot"></i>
-                            Available
-                        </span>
-
-                        <span>
-                            <i class="legend-dot occupied-dot"></i>
-                            Occupied
-                        </span>
-                    </div>
-
-                    <div class="parking-grid compact-grid" id="parkingPreviewGrid">
-                        <div class="loading-text">
-                            Loading parking slots...
-                        </div>
-                    </div>
-
-                </section>
-
-                <!-- RESERVATION RECORDS -->
-                <section class="panel reservation-history-panel">
-
-                    <div class="panel-heading">
-                        <div>
-                            <p class="eyebrow">UPCOMING & PREVIOUS BOOKINGS</p>
-                            <h3>Reservation Records</h3>
-                        </div>
-                    </div>
-
-                    <div class="table-wrapper">
-
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>Vehicle Number</th>
-                                    <th>Slot</th>
-                                    <th>Date</th>
-                                    <th>Entry</th>
-                                    <th>Exit</th>
-                                    <th>Status</th>
-                                    <th>Action</th>
-                                </tr>
-                            </thead>
-
-                            <tbody id="reservationsTable">
-                                <tr>
-                                    <td colspan="7" class="loading-text">
-                                        Loading reservation records...
-                                    </td>
-                                </tr>
-                            </tbody>
-                        </table>
-
-                    </div>
-
-                </section>
-
-            </div>
-
-        </div>
-
-    </section>
-
-
-    <!-- PARKING PAGE -->
-    <section class="view" data-view="parking" hidden>
-
-        <div class="page-heading">
-            <div>
-                <p class="eyebrow">LIVE SLOT MONITORING</p>
-                <h2>Parking Management</h2>
-                <p class="subheading">
-                    View the current status of all 12 parking slots.
-                </p>
-            </div>
-        </div>
-
-        <div class="stats">
-
-            <div class="stat-card">
-                <div class="stat-icon total-icon">P</div>
-                <div>
-                    <p>Total Slots</p>
-                    <h3 id="parkingTotal">12</h3>
-                </div>
-            </div>
-
-            <div class="stat-card">
-                <div class="stat-icon available-icon">✓</div>
-                <div>
-                    <p>Available</p>
-                    <h3 id="parkingAvailable">12</h3>
-                </div>
-            </div>
-
-            <div class="stat-card">
-                <div class="stat-icon occupied-icon">↗</div>
-                <div>
-                    <p>Occupied</p>
-                    <h3 id="parkingOccupied">0</h3>
-                </div>
-            </div>
-
-        </div>
-
-        <section class="panel parking-page-panel">
-
-            <div class="panel-heading">
-                <div>
-                    <p class="eyebrow">PARKING LAYOUT</p>
-                    <h3>All Parking Slots</h3>
-                </div>
-
-                <span class="live-label">
-                    <span class="status-dot"></span> Live
-                </span>
-            </div>
-
-            <div class="slot-legend">
-                <span>
-                    <i class="legend-dot available-dot"></i>
-                    Available
-                </span>
-
-                <span>
-                    <i class="legend-dot occupied-dot"></i>
-                    Occupied
-                </span>
-            </div>
-
-            <div class="parking-grid full-grid" id="parkingGrid">
-                <div class="loading-text">
-                    Loading parking slots...
-                </div>
-            </div>
-
-        </section>
-
-    </section>
-
-
-    <!-- ANALYTICS PAGE -->
-    <section class="view" data-view="analytics" hidden>
-
-        <div class="page-heading">
-            <div>
-                <p class="eyebrow">PARKING INSIGHTS</p>
-                <h2>Analytics</h2>
-                <p class="subheading">
-                    Understand parking usage and predicted demand.
-                </p>
-            </div>
-        </div>
-
-        <div class="analytics-stats">
-
-            <div class="stat-card">
-                <div class="stat-icon total-icon">P</div>
-                <div>
-                    <p>Total Slots</p>
-                    <h3 id="analyticsTotal">12</h3>
-                </div>
-            </div>
-
-            <div class="stat-card">
-                <div class="stat-icon occupied-icon">↗</div>
-                <div>
-                    <p>Occupied</p>
-                    <h3 id="analyticsOccupied">0</h3>
-                </div>
-            </div>
-
-            <div class="stat-card">
-                <div class="stat-icon available-icon">✓</div>
-                <div>
-                    <p>Available</p>
-                    <h3 id="analyticsAvailable">12</h3>
-                </div>
-            </div>
-
-            <div class="stat-card">
-                <div class="stat-icon cancelled-icon">×</div>
-                <div>
-                    <p>Cancelled</p>
-                    <h3 id="analyticsCancelled">0</h3>
-                </div>
-            </div>
-
-        </div>
-
-        <!-- HOURLY BOOKING ACTIVITY -->
-        <section class="panel chart-panel">
-
-            <div class="panel-heading">
-                <div>
-                    <p class="eyebrow">ACTIVITY REPORT</p>
-                    <h3>Hourly Booking Activity</h3>
-                </div>
-
-                <span class="chart-caption">
-                    Actual bookings by hour
-                </span>
-            </div>
-
-            <div id="hourlyChart" class="chart-area">
-                <p class="loading-text">
-                    Loading analytics...
-                </p>
-            </div>
-
-        </section>
-
-        <!-- MACHINE LEARNING PREDICTION -->
-        <section class="panel chart-panel prediction-chart-panel">
-
-            <div class="panel-heading">
-                <div>
-                    <p class="eyebrow">MACHINE LEARNING MODEL</p>
-                    <h3>24-Hour Parking Demand Forecast</h3>
-                    <p class="subheading">
-                        Estimated booking demand for each hour.
+                    <p class="view-head__lede">
+                        Anything below 70% confidence, or a failed read, waits here. Approve the
+                        plate the camera saw, or correct it — both are audited.
                     </p>
-                </div>
-
-                <span class="prediction-tag">AI FORECAST</span>
-            </div>
-
-            <!-- PREDICTION SUMMARY -->
-            <div class="prediction-summary">
-
-                <div class="prediction-summary-card">
-                    <span>Peak Demand Hour</span>
-                    <strong id="peakHour">--</strong>
-                </div>
-
-                <div class="prediction-summary-card">
-                    <span>Predicted Peak Bookings</span>
-                    <strong id="peakDemand">--</strong>
-                </div>
-
-                <div class="prediction-summary-card">
-                    <span>Demand Level</span>
-                    <strong id="analyticsDemandLevel">--</strong>
-                </div>
-
-                <div class="prediction-summary-card">
-                    <span>Quietest Hour</span>
-                    <strong id="quietestHour">--</strong>
-                </div>
-
-            </div>
-
-            <!-- PREDICTION CHART -->
-            <div id="predictionChart" class="chart-area prediction-chart">
-                <p class="loading-text">
-                    Loading machine learning predictions...
-                </p>
-            </div>
-
-            <!-- SMART RECOMMENDATION -->
-            <div class="panel smart-insight-panel">
-
-                <div class="panel-heading">
-                    <div>
-                        <p class="eyebrow">SMART PARKING ASSISTANT</p>
-                        <h3>AI Recommendation</h3>
+                    <div class="view-head__aside">
+                        <div class="segmented" role="group" aria-label="Filter events">
+                            <button class="segmented__btn is-active" type="button"
+                                    data-filter="review" aria-pressed="true">Needs review</button>
+                            <button class="segmented__btn" type="button"
+                                    data-filter="all" aria-pressed="false">All events</button>
+                        </div>
+                        <span class="hotkey-hint" id="queueCount">—</span>
                     </div>
+                </header>
 
-                    <span class="prediction-symbol">✦</span>
+                <div class="triage" id="eventsQueue" aria-live="polite"></div>
+            </section>
+
+            <!-- ================= VIEW 03 — LEDGER ================= -->
+            <section class="view" data-view="history" id="view-history"
+                     {% if view != 'history' %}hidden{% endif %}
+                     aria-labelledby="historyTitle">
+                <header class="view-head">
+                    <p class="eyebrow">Ledger</p>
+                    <div class="view-head__title">
+                        <h1 id="historyTitle">Every stay, <em>on the record</em></h1>
+                    </div>
+                    <p class="view-head__lede">
+                        Sorted and paged by the database, not the browser. Search accepts a plain
+                        plate fragment or a regular expression.
+                    </p>
+                </header>
+
+                <div id="historyTable"></div>
+            </section>
+
+            <!-- ================= VIEW 04 — ANALYTICS ================= -->
+            <section class="view" data-view="analytics" id="view-analytics"
+                     {% if view != 'analytics' %}hidden{% endif %}
+                     aria-labelledby="analyticsTitle">
+                <header class="view-head">
+                    <p class="eyebrow">Analytics · trailing 24 h</p>
+                    <div class="view-head__title">
+                        <h1 id="analyticsTitle">How the lot <em>actually</em> behaves</h1>
+                    </div>
+                    <p class="view-head__lede">
+                        Dwell, turnover, and demand shape. No revenue, no projections — only what
+                        the gate can prove.
+                    </p>
+                </header>
+
+                <div class="kpis" id="analyticsKpis" aria-label="Analytics metrics"></div>
+
+                <div class="charts">
+                    <section class="chart-card" aria-labelledby="dwellTitle">
+                        <div class="chart-card__head">
+                            <h2 id="dwellTitle">Dwell distribution</h2>
+                            <span class="chart-card__meta" id="dwellMeta">—</span>
+                        </div>
+                        <div class="chart-card__body" id="dwellChart"></div>
+                    </section>
+
+                    <section class="chart-card" aria-labelledby="demandTitle">
+                        <div class="chart-card__head">
+                            <h2 id="demandTitle">Demand by local hour</h2>
+                            <span class="chart-card__meta" id="demandMeta">—</span>
+                        </div>
+                        <div class="chart-card__body" id="demandChart"></div>
+                    </section>
+
+                    <section class="chart-card" aria-labelledby="tierTitle">
+                        <div class="chart-card__head">
+                            <h2 id="tierTitle">Utilisation by tier</h2>
+                            <span class="chart-card__meta" id="tierMeta">—</span>
+                        </div>
+                        <div class="chart-card__body" id="tierChart"></div>
+                    </section>
                 </div>
+            </section>
 
-                <p id="smartRecommendation" class="booking-note">
-                    Generating a smart parking recommendation...
-                </p>
+        </main>
+    </div>
+</div>
 
-            </div>
+<div class="toasts" id="toasts" role="region" aria-label="Notifications"></div>
 
-            <p class="booking-note">
-                Predictions are estimates generated from the available booking records.
-                Actual demand may differ.
-            </p>
-
-        </section>
-
-    </section>
-
-
-    <!-- HISTORY PAGE -->
-    <section class="view" data-view="history" hidden>
-
-        <div class="page-heading">
-            <div>
-                <p class="eyebrow">RECORDS & ACTIVITY</p>
-                <h2>Parking History</h2>
-                <p class="subheading">
-                    Review previous parking bookings and cancellations.
-                </p>
-            </div>
-        </div>
-
-        <section class="panel history-panel">
-
-            <div class="panel-heading">
-                <div>
-                    <p class="eyebrow">TRANSACTION LOG</p>
-                    <h3>Booking Records</h3>
-                </div>
-
-                <span class="history-label">
-                    Recent activity
-                </span>
-            </div>
-
-            <div class="table-wrapper">
-
-                <table>
-                    <thead>
-                        <tr>
-                            <th>Vehicle Number</th>
-                            <th>Slot</th>
-                            <th>Booking Time</th>
-                            <th>Exit Time</th>
-                            <th>Status</th>
-                        </tr>
-                    </thead>
-
-                    <tbody id="historyTable">
-                        <tr>
-                            <td colspan="5" class="loading-text">
-                                Loading history...
-                            </td>
-                        </tr>
-                    </tbody>
-                </table>
-
-            </div>
-
-        </section>
-
-    </section>
-
-</main>
-
-<footer>
-    <strong>ParkPulse</strong>
-    <span>Intelligent Parking Management System</span>
-</footer>
-
-<script src="{{ url_for('static', filename='script.js') }}"></script>
-
+<script type="module" src="{{ url_for('static', filename='js/main.js') }}"></script>
 </body>
 </html>

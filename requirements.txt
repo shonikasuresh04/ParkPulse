@@ -1,6 +1,11 @@
-Flask
-numpy
-pandas
-scikit-learn
-matplotlib
-gunicorn
+# Runtime dependencies — pinned for reproducible installs.
+Flask==3.1.3
+Werkzeug==3.1.9
+gunicorn==27.0.1
+numpy==2.4.6
+pandas==3.1.2
+scikit-learn==1.9.1
+
+# Camera / vision pipeline (CPU only, ONNX Runtime)
+onnxruntime==1.32.0
+opencv-python-headless==5.1.0.95
