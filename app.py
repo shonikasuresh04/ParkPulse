@@ -1,5 +1,5 @@
 
-from flask import Flask, render_template, request, jsonify
+from flask import Flask, abort, render_template, request, jsonify
 import sqlite3
 import os
 from datetime import datetime, date
@@ -11,6 +11,15 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATABASE = os.path.join(BASE_DIR, 'database', 'parking.db')
 
 TOTAL_SLOTS = 12
+
+# Server-rendered views. Each one is a real URL so deep links, refresh and
+# the browser's back button all behave; the client router enhances from here.
+VIEW_TITLES = {
+    'dashboard': 'Overview',
+    'parking': 'Lot monitor',
+    'analytics': 'Analytics',
+    'history': 'History',
+}
 
 
 def get_db_connection():
@@ -159,7 +168,23 @@ def get_next_reservations():
 
 @app.route('/')
 def home():
-    return render_template('index.html')
+    return render_template(
+        'index.html',
+        view='dashboard',
+        title=VIEW_TITLES['dashboard'],
+    )
+
+
+@app.route('/<view_name>')
+def view_page(view_name):
+    if view_name not in VIEW_TITLES:
+        abort(404)
+
+    return render_template(
+        'index.html',
+        view=view_name,
+        title=VIEW_TITLES[view_name],
+    )
 
 
 @app.route('/api/slots', methods=['GET'])

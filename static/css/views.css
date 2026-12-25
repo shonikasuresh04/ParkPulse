@@ -1,0 +1,334 @@
+/* ==========================================================================
+   ParkPulse — View-specific composition
+   ========================================================================== */
+
+/* --- Overview: ticket strip under the title -------------------------- */
+
+.ticket {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border: var(--hairline) dashed var(--rule-strong);
+  border-radius: var(--radius-sm);
+  background: var(--paper-2);
+}
+
+.ticket__row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--ink-3);
+}
+
+.ticket__row strong {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.ticket__perf {
+  height: 1px;
+  background-image: repeating-linear-gradient(
+    to right,
+    var(--rule-strong) 0 3px,
+    transparent 3px 7px
+  );
+}
+
+/* --- Overview side: forecast + quick actions ------------------------- */
+
+.quick-form {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.quick-form__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.quick-form__actions .btn--primary {
+  flex: 1;
+}
+
+.fact-list {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.fact {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding-block: var(--space-2);
+  border-bottom: var(--hairline) solid var(--rule);
+  font-size: var(--text-sm);
+}
+
+.fact:last-child {
+  border-bottom: 0;
+}
+
+.fact__key {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-4);
+}
+
+.fact__value {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.fact__value--accent {
+  color: var(--accent);
+}
+
+/* --- Parking view: detail rail --------------------------------------- */
+
+.detail {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.detail__bay {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding-bottom: var(--space-3);
+  border-bottom: var(--hairline) solid var(--rule);
+}
+
+.detail__id {
+  font-family: var(--font-display);
+  font-size: 2.75rem;
+  line-height: 0.9;
+  letter-spacing: -0.03em;
+}
+
+.detail__state {
+  display: grid;
+  gap: var(--space-1);
+  justify-items: end;
+}
+
+.bay-picker {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: var(--space-1);
+}
+
+.bay-picker__cell {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 1 / 0.72;
+  border: var(--hairline) solid var(--rule);
+  border-radius: 2px;
+  background: var(--surface-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--ink-3);
+  transition: all var(--dur-1) var(--ease);
+}
+
+.bay-picker__cell:hover {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+.bay-picker__cell[data-state="occupied"] {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--on-ink);
+}
+
+.bay-picker__cell[data-state="reserved"] {
+  border-color: var(--accent);
+  background: var(--accent-wash);
+  color: var(--accent);
+}
+
+.bay-picker__cell[aria-pressed="true"] {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+/* --- Analytics -------------------------------------------------------- */
+
+.analytics-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  border: var(--hairline) solid var(--rule);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.kpi {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-4) var(--space-5);
+  border-right: var(--hairline) solid var(--rule);
+  min-width: 0;
+}
+
+.kpi:last-child {
+  border-right: 0;
+}
+
+.kpi__value {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 1.6rem;
+  font-weight: 500;
+  letter-spacing: -0.03em;
+  line-height: 1;
+}
+
+.kpi__value--accent {
+  color: var(--accent);
+}
+
+.kpi__sub {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--ink-4);
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.analytics-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.9fr) minmax(15rem, 0.85fr);
+  gap: var(--space-5);
+  align-items: start;
+}
+
+@media (max-width: 1080px) {
+  .analytics-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 720px) {
+  .kpi {
+    border-bottom: var(--hairline) solid var(--rule);
+  }
+}
+
+/* --- History ---------------------------------------------------------- */
+
+.history-panel .table-wrap {
+  max-height: min(64vh, 40rem);
+  overflow-y: auto;
+}
+
+.ledger-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--ink-3);
+}
+
+.ledger-summary strong {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+/* --- Utility ---------------------------------------------------------- */
+
+.stack {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.stack--tight {
+  gap: var(--space-2);
+}
+
+.row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.inline-group {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.text-sm {
+  font-size: var(--text-sm);
+}
+
+.text-xs {
+  font-size: var(--text-xs);
+}
+
+.accent {
+  color: var(--accent);
+}
+
+.divider {
+  height: 1px;
+  background: var(--rule);
+  border: 0;
+}
+
+.push-right {
+  margin-left: auto;
+}
+
+.footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-4) var(--space-8);
+  border-top: var(--hairline) solid var(--rule);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  letter-spacing: 0.04em;
+  color: var(--ink-4);
+}
+
+.footer strong {
+  color: var(--ink-3);
+  font-weight: 500;
+}
+
+/* Spacing utilities — only these five exist, mapped to tokens. */
+.grow {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+
+.mt-1 { margin-top: var(--space-1); }
+.mt-2 { margin-top: var(--space-2); }
+.mt-3 { margin-top: var(--space-3); }
+.mt-4 { margin-top: var(--space-4); }
+.mt-5 { margin-top: var(--space-5); }
+.mb-2 { margin-bottom: var(--space-2); }
+.mb-5 { margin-bottom: var(--space-5); }
+
+@media (max-width: 900px) {
+  .footer {
+    padding-inline: var(--space-4);
+  }
+}
