@@ -27,8 +27,12 @@ let bays = [];
 let lot = null;
 let selected = null;
 let loading = false;
-/** @type {Set<string>} */
+/** Plates the operator has dismissed this session. @type {Set<string>} */
 const acknowledged = new Set();
+/** Plates that have already sounded the alert tone. @type {Set<string>} */
+const announced = new Set();
+/** The single live banner, reused instead of appended to. @type {HTMLElement|null} */
+let alertBanner = null;
 /** @type {string[]} */
 let tiles = [];
 
@@ -359,30 +363,59 @@ export async function refresh() {
 }
 
 /** Alerts pulse and need one explicit acknowledgement per plate per session. */
+function dismissAlerts() {
+  for (const bay of bays) {
+    if (bay.watchlist_tag === "Alert" && bay.vehicle) acknowledged.add(bay.vehicle);
+  }
+  if (alertBanner) {
+    alertBanner.remove();
+    alertBanner = null;
+  }
+}
+
+/**
+ * One banner, one tone per newly-seen Alert plate. Refreshes happen on every
+ * gate event and every 30 s, so this must be idempotent: without dedupe the
+ * panel stacks banners and replays the siren indefinitely.
+ */
 function checkAlerts() {
-  const alerts = bays.filter((bay) => bay.watchlist_tag === "Alert" && !acknowledged.has(bay.vehicle));
-  if (!alerts.length) return;
+  const alerts = bays.filter(
+    (bay) => bay.watchlist_tag === "Alert" && bay.vehicle && !acknowledged.has(bay.vehicle),
+  );
 
-  audio.alert();
+  if (!alerts.length) {
+    if (alertBanner) {
+      alertBanner.remove();
+      alertBanner = null;
+    }
+    return;
+  }
 
-  const bar = el("div", { className: "alert-banner", attrs: { role: "alert" } }, [
-    el("span", {
-      textContent: `${alerts.length} Alert ${alerts.length === 1 ? "plate" : "plates"} on site: ${alerts.map((bay) => plateDisplay(bay.vehicle)).join(", ")}`,
-    }),
-    el("button", {
-      className: "btn btn--accent btn--sm",
-      attrs: { type: "button" },
-      textContent: "Acknowledge",
-      on: {
-        click: () => {
-          for (const bay of alerts) acknowledged.add(bay.vehicle);
-          bar.remove();
-        },
-      },
-    }),
-  ]);
+  const fresh = alerts.filter((bay) => !announced.has(bay.vehicle));
+  if (fresh.length) {
+    for (const bay of fresh) announced.add(bay.vehicle);
+    audio.alert();
+  }
 
-  ui.grid?.before(bar);
+  const plates = alerts.map((bay) => plateDisplay(bay.vehicle)).join(", ");
+  const label = `${alerts.length} Alert ${alerts.length === 1 ? "plate" : "plates"} on site: ${plates}`;
+
+  if (!alertBanner) {
+    alertBanner = el("div", { className: "alert-banner", attrs: { role: "alert" } }, [
+      el("span"),
+      el("button", {
+        className: "btn btn--accent btn--sm",
+        attrs: { type: "button" },
+        textContent: "Dismiss",
+        on: { click: dismissAlerts },
+      }),
+    ]);
+  }
+
+  const text = alertBanner.querySelector("span");
+  if (text && text.textContent !== label) text.textContent = label;
+
+  if (!alertBanner.isConnected && ui.grid) ui.grid.before(alertBanner);
 }
 
 function closeGateLoop() {

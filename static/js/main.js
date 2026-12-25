@@ -387,6 +387,11 @@ function wireKeyboard() {
     const keyboard = /** @type {KeyboardEvent} */ (event);
     if (keyboard.metaKey || keyboard.ctrlKey || keyboard.altKey) return;
 
+    // An open sheet owns the keyboard. Shortcuts must not fire behind it and
+    // replace an in-progress correction; Escape is the only way out.
+    const modal = document.querySelector('dialog[open], [aria-modal="true"], .modal--open');
+    if (modal && keyboard.key !== "Escape") return;
+
     if (keyboard.key === "Escape") {
       document.querySelectorAll("dialog[open]").forEach((dialog) => {
         if (dialog instanceof HTMLDialogElement) closeDialog(dialog);

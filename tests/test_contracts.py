@@ -152,14 +152,18 @@ def test_events_confidence_and_decision_filters(appmod, conn):
 
     low = events.query_events(conn, max_confidence=0.70)
     assert [e["confidence"] for e in low["events"]] == [0.61, 0.42]
-    assert all(e["needs_review"] for e in low["events"])
+    # Confidence filters are factual: a correct read can still be low-confidence.
+    # Whether it belongs in the review queue is a separate, resolved-aware call.
+    by_confidence = {e["confidence"]: e["needs_review"] for e in low["events"]}
+    assert by_confidence[0.42] is True
+    assert by_confidence[0.61] is False  # already overridden by a human
 
     failed = events.query_events(conn, decision="Failed")
     assert len(failed["events"]) == 1
     assert failed["events"][0]["reason"] == "plate_unreadable"
 
     review = events.query_events(conn, review_only=True)
-    assert len(review["events"]) == 2
+    assert [e["decision"] for e in review["events"]] == ["Failed"]
 
 
 def test_events_endpoint_is_paginated(client):
@@ -644,3 +648,147 @@ def test_bays_have_no_hardcoded_twelve(appmod):
 
     source = inspect.getsource(appmod)
     assert "TOTAL_SLOTS" not in source
+
+
+# --------------------------------------------------------------------------- #
+# Punch list regressions
+# --------------------------------------------------------------------------- #
+
+def test_overridden_event_leaves_review_queue(appmod, client, conn):
+    import events
+    from timeutil import utc_now  # noqa: F401  (keeps the fixture honest)
+
+    event_id = events.record_scan(
+        conn, phase="entry", decision="Allocated",
+        plate_normalized="KA02MN1234", confidence=0.45, category="sedan",
+    )
+    conn.commit()
+
+    def queue_ids():
+        return [
+            event["id"]
+            for event in client.get("/api/events?review=1&limit=50").get_json()["events"]
+        ]
+
+    assert event_id in queue_ids()
+
+    response = client.post(
+        f"/api/events/{event_id}/override",
+        json={"plate": "KA02MN1234", "reason": "Misread", "attendant_id": "ATT-07"},
+    )
+    assert response.status_code == 200
+    assert response.get_json()["event"]["needs_review"] is False
+
+    assert event_id not in queue_ids(), "a corrected read stayed in the triage queue"
+
+    listed = client.get("/api/events?limit=50").get_json()["events"]
+    stored = next(event for event in listed if event["id"] == event_id)
+    assert stored["needs_review"] is False
+
+
+def test_approved_event_leaves_review_queue(appmod, client, conn):
+    import events
+
+    event_id = events.record_scan(
+        conn, phase="entry", decision="Failed",
+        plate_raw="KA02MN5555", plate_normalized="KA02MN5555",
+        confidence=0.45, category="sedan", reason="plate_unreadable",
+    )
+    conn.commit()
+
+    def queue_ids():
+        return [
+            event["id"]
+            for event in client.get("/api/events?review=1&limit=50").get_json()["events"]
+        ]
+
+    assert event_id in queue_ids()
+
+    response = client.post(
+        f"/api/events/{event_id}/approve", json={"attendant_id": "ATT-07"}
+    )
+    assert response.status_code == 200
+    assert response.get_json()["event"]["needs_review"] is False
+    assert event_id not in queue_ids(), "an approved read stayed in the triage queue"
+
+
+def test_needs_review_treats_resolved_decisions_as_done(appmod, conn):
+    import events
+
+    for decision in ("Overridden", "Approved"):
+        event_id = events.record_scan(
+            conn, phase="entry", decision=decision,
+            plate_normalized="KA02MN2222", confidence=0.2,
+        )
+        conn.commit()
+        row = events.event_by_id(conn, event_id)
+        assert events.needs_review(row) is False
+
+    failed = events.record_scan(
+        conn, phase="entry", decision="Failed",
+        plate_raw="KA02MN3333", confidence=0.9, reason="plate_unreadable",
+    )
+    conn.commit()
+    assert events.needs_review(events.event_by_id(conn, failed)) is True
+
+
+def test_cancelled_stays_do_not_change_occupancy(appmod, conn):
+    import analytics
+    import lot_config
+    from timeutil import utc_now
+
+    now = utc_now()
+    fmt = "%Y-%m-%d %H:%M:%S"
+
+    conn.execute(
+        "INSERT INTO parking_history (vehicle_number, slot_number, booking_time, exit_time, status)"
+        " VALUES (?,?,?,?,?)",
+        ("KA02MNBASE", 1, (now - timedelta(hours=6)).strftime(fmt),
+         (now - timedelta(hours=4)).strftime(fmt), "Completed"),
+    )
+    conn.commit()
+
+    lot = lot_config.read_lot(conn)
+    before = analytics.build_analytics(conn, lot, days=7)
+
+    for index in range(10):
+        conn.execute(
+            "INSERT INTO parking_history (vehicle_number, slot_number, booking_time, exit_time, status)"
+            " VALUES (?,?,?,?,?)",
+            (f"KA02MNCANC{index}", (index % 12) + 1,
+             (now - timedelta(hours=3)).strftime(fmt), None, "Cancelled"),
+        )
+    conn.commit()
+
+    after = analytics.build_analytics(conn, lot, days=7)
+
+    assert after["hourly"]["utilisation"] == before["hourly"]["utilisation"]
+    assert after["hourly"]["entries"] == before["hourly"]["entries"]
+    assert after["hourly"]["exits"] == before["hourly"]["exits"]
+    assert [tier["utilisation_24h"] for tier in after["tiers"]] == [
+        tier["utilisation_24h"] for tier in before["tiers"]
+    ]
+    assert after["peak"] == before["peak"]
+    assert after["dwell"]["samples"] == before["dwell"]["samples"]
+    assert after["sessions"]["cancelled"] == before["sessions"]["cancelled"] + 10
+
+
+def test_connection_uses_wal_and_busy_timeout(appmod):
+    conn = appmod.get_db_connection()
+    try:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 10000
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL
+    finally:
+        conn.close()
+
+
+def test_entrypoint_debug_is_opt_in(appmod):
+    import inspect
+
+    source = inspect.getsource(appmod)
+    assert 'os.environ.get("FLASK_DEBUG", "0") == "1"' in source
+    assert "app.run(debug=True" not in source
+    # The dev entrypoint must bind all interfaces, or the preview proxy cannot reach it.
+    assert 'os.environ.get("PARKPULSE_HOST", "0.0.0.0")' in source
+    assert "app.run(host=host" in source

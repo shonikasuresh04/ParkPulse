@@ -240,11 +240,15 @@ th[aria-sort="none"] .data-table__sort:hover .data-table__arrow {
   max-height: 30rem;
   overflow-y: auto;
   overscroll-behavior: contain;
+  /* The feed manages its own anchoring (buffer behind a pill, offset
+     compensation); native anchoring would double-correct. */
+  overflow-anchor: none;
 }
 
 .event-feed__list {
   display: flex;
   flex-direction: column;
+  overflow-anchor: none;
   margin: 0;
   padding: 0;
   list-style: none;

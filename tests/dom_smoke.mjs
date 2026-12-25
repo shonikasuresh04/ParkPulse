@@ -36,7 +36,7 @@ const bays = Array.from({ length: 12 }, (_, index) => {
     reserved: false,
     booking_time: occupied ? "2026-12-25T09:00:00Z" : null,
     occupied_for_minutes: occupied ? 60 + id : null,
-    watchlist_tag: id === 3 ? "VIP" : null,
+    watchlist_tag: id === 3 ? "VIP" : id === 7 ? "Alert" : null,
   };
 });
 
@@ -161,6 +161,7 @@ global.HTMLButtonElement = window.HTMLButtonElement;
 global.HTMLSelectElement = window.HTMLSelectElement;
 global.HTMLTextAreaElement = window.HTMLTextAreaElement;
 global.HTMLImageElement = window.HTMLImageElement;
+global.HTMLDialogElement = window.HTMLDialogElement;
 global.Node = window.Node;
 global.Event = window.Event;
 global.CustomEvent = window.CustomEvent;
@@ -325,9 +326,10 @@ if (chips[0]) {
 }
 
 // Feed must not move the layout when the operator has scrolled away.
-const feedList = document.querySelector(".event-feed__list");
+// The scroll container is .event-feed__stage — the <ol> inside it never scrolls.
+const stage = document.querySelector(".event-feed__stage");
 const quietRows = document.querySelectorAll(".event-row").length;
-feedList.scrollTop = 480;
+stage.scrollTop = 480;
 source.dispatch("scan", {
   data: JSON.stringify({
     type: "scan_event",
@@ -338,6 +340,11 @@ await new Promise((resolveTick) => window.setTimeout(resolveTick, 40));
 const newPill = document.querySelector(".event-feed__new");
 check("scrolled feed buffers new rows", document.querySelectorAll(".event-row").length === quietRows, "rows changed");
 check("buffered rows surface as an N-new pill", newPill && !newPill.hidden, "pill missing");
+
+newPill?.click();
+await new Promise((resolveTick) => window.setTimeout(resolveTick, 40));
+check("pill releases the buffer on click", document.querySelectorAll(".event-row").length === quietRows + 1, `rows=${document.querySelectorAll(".event-row").length}`);
+check("pill returns the operator to the top", stage.scrollTop === 0, `scrollTop=${stage.scrollTop}`);
 
 // Command palette.
 document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
@@ -353,6 +360,40 @@ openScanDialog();
 await new Promise((resolveTick) => window.setTimeout(resolveTick, 30));
 check("scan sheet renders a dropzone", Boolean(document.querySelector("#scanDialog .scan__drop")));
 check("scan sheet offers simulator presets", document.querySelectorAll("#scanDialog [data-scenario]").length === 4);
+
+// --- Alert banner: one banner, one tone, dismissable ------------------
+const alertCount = () => document.querySelectorAll(".alert-banner").length;
+check("alert banner renders for the Alert plate", alertCount() === 1, `banners=${alertCount()}`);
+
+window.parkpulse.refresh();
+await new Promise((resolveTick) => window.setTimeout(resolveTick, 220));
+window.parkpulse.refresh();
+await new Promise((resolveTick) => window.setTimeout(resolveTick, 220));
+check("refreshes do not stack alert banners", alertCount() === 1, `banners=${alertCount()}`);
+
+document.querySelector(".alert-banner button")?.click();
+await new Promise((resolveTick) => window.setTimeout(resolveTick, 60));
+check("dismiss removes the banner", alertCount() === 0, `banners=${alertCount()}`);
+
+window.parkpulse.refresh();
+await new Promise((resolveTick) => window.setTimeout(resolveTick, 220));
+check("a dismissed alert stays dismissed", alertCount() === 0, `banners=${alertCount()}`);
+
+// --- Modal isolation for global hotkeys -------------------------------
+document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+await new Promise((resolveTick) => window.setTimeout(resolveTick, 40));
+check("Escape leaves no sheet open", !document.querySelector("dialog[open]"));
+
+openOverrideDialog({ mode: "event", event: events[2] });
+await new Promise((resolveTick) => window.setTimeout(resolveTick, 40));
+document.dispatchEvent(new KeyboardEvent("keydown", { key: "s", bubbles: true }));
+await new Promise((resolveTick) => window.setTimeout(resolveTick, 40));
+check("S does not fire behind an open sheet", !document.querySelector("#scanDialog[open]"), "scan sheet opened");
+check("the open sheet survives the hotkey", Boolean(document.querySelector("#overrideDialog[open]")), "override sheet was closed");
+
+document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+await new Promise((resolveTick) => window.setTimeout(resolveTick, 40));
+check("Escape dismisses the top sheet", !document.querySelector("#overrideDialog[open]"), "sheet still open");
 
 check("no console errors during boot", errors.length === 0, errors.slice(0, 3).join(" | "));
 check("no console warnings during boot", warnings.length === 0, warnings.slice(0, 3).join(" | "));

@@ -256,8 +256,29 @@ def serialize_event(row: sqlite3.Row) -> dict:
     }
 
 
+# Decisions that mean a human has already settled the read. Confidence is no
+# longer a reason to queue them again.
+RESOLVED_DECISIONS = ("Overridden", "Approved")
+
+
+def is_resolved(row) -> bool:
+    """True once a human has corrected or approved this read."""
+    if row["decision"] in RESOLVED_DECISIONS:
+        return True
+    # Approvals keep the original decision (Allocated/Freed) so the lot state
+    # stays truthful; they are marked in override_reason instead.
+    reason = (row["override_reason"] or "").strip().lower()
+    return reason == "approved"
+
+
 def needs_review(row: sqlite3.Row) -> bool:
-    """A scan an attendant should look at: low confidence or a hard failure."""
+    """A scan an attendant should look at: low confidence or a hard failure.
+
+    Resolved reads are never queued — otherwise a corrected plate would sit in
+    the queue forever and the queue could only grow.
+    """
+    if is_resolved(row):
+        return False
     confidence = row["confidence"]
     if confidence is not None and confidence < REVIEW_CONFIDENCE:
         return True
@@ -313,6 +334,8 @@ def query_events(
             "(decision = 'Failed' OR (confidence IS NOT NULL AND confidence < ?))"
         )
         params.append(REVIEW_CONFIDENCE)
+        where.append("decision NOT IN ('Overridden', 'Approved')")
+        where.append("COALESCE(NULLIF(TRIM(override_reason), ''), '') <> 'Approved'")
 
     clause = f"WHERE {' AND '.join(where)}" if where else ""
     sortable = {"id", "created_at", "confidence", "latency_ms", "decision", "phase"}

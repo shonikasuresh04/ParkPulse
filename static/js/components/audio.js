@@ -14,6 +14,9 @@ const MUTE_KEY = "parkpulse.muted";
 /** @type {AudioContext|null} */
 let context = null;
 let muted = false;
+// Nothing is synthesised before the operator has touched the page: browsers
+// refuse to start an AudioContext otherwise and log an autoplay warning.
+let unlocked = false;
 
 try {
   muted = window.localStorage.getItem(MUTE_KEY) === "1";
@@ -24,8 +27,23 @@ try {
 function ensureContext() {
   if (typeof window.AudioContext !== "function") return null;
   if (!context) context = new window.AudioContext();
-  if (context.state === "suspended") void context.resume();
+  if (context.state === "suspended") {
+    // resume() can reject if called without a gesture; that is not an error
+    // worth throwing, the next gesture unlocks it.
+    context.resume().catch(() => {});
+  }
   return context;
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener(
+    "pointerdown",
+    () => {
+      unlocked = true;
+      ensureContext();
+    },
+    { once: true, passive: true },
+  );
 }
 
 /**
@@ -33,7 +51,7 @@ function ensureContext() {
  *          delay?: number, sweepTo?: number}} options
  */
 function tone(options) {
-  if (muted) return;
+  if (muted || !unlocked) return;
   const audio = ensureContext();
   if (!audio) return;
 
