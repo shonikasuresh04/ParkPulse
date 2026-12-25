@@ -28,6 +28,42 @@
  */
 
 /**
+ * @typedef {Object} LotBay
+ * @property {number} id
+ * @property {'large'|'medium'|'small'} tier
+ * @property {string} label
+ */
+
+/**
+ * @typedef {Object} Lot
+ * @property {string} name
+ * @property {number} total_slots
+ * @property {string} timezone
+ * @property {LotBay[]} bays
+ * @property {Record<string, number>} tier_counts
+ */
+
+/**
+ * @typedef {Object} ScanEvent
+ * @property {number} id
+ * @property {string} created_at       UTC ISO (…Z)
+ * @property {string} created_at_local Site-local ISO with offset
+ * @property {'entry'|'exit'} phase
+ * @property {string} gate
+ * @property {string|null} plate_raw
+ * @property {string|null} plate_normalized
+ * @property {number|null} confidence
+ * @property {number|null} latency_ms
+ * @property {'Allocated'|'Freed'|'Failed'|'Overridden'} decision
+ * @property {string|null} reason
+ * @property {number|null} slot_number
+ * @property {string|null} category
+ * @property {string|null} actor
+ * @property {string|null} override_reason
+ * @property {boolean} needs_review
+ */
+
+/**
  * @typedef {Object} Analytics
  * @property {number} total_slots
  * @property {number} occupied_slots
@@ -42,9 +78,12 @@
  * @property {number} id
  * @property {string} vehicle_number
  * @property {number} slot_number
- * @property {string} booking_time  SQLite UTC timestamp
- * @property {string} exit_time     SQLite UTC timestamp
+ * @property {string|null} vehicle_type
  * @property {string} status
+ * @property {string|null} booked_at          UTC ISO
+ * @property {string|null} released_at        UTC ISO
+ * @property {string|null} booked_at_local    site-local ISO
+ * @property {string|null} released_at_local  site-local ISO
  */
 
 /**
@@ -128,7 +167,51 @@ async function request(path, options = {}) {
   return payload;
 }
 
+/**
+ * Serialise a query object, dropping empty values so URLs stay readable.
+ * @param {Record<string, unknown>} params
+ */
+function withQuery(params = {}) {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === "") continue;
+    search.set(key, String(value));
+  }
+  const text = search.toString();
+  return text ? `?${text}` : "";
+}
+
 export const api = {
+  /** @returns {Promise<Lot>} */
+  lot: () => request("/api/lot"),
+
+  /**
+   * @param {{limit?: number, offset?: number, sort?: string, dir?: string,
+   *          decision?: string, phase?: string, max_confidence?: number,
+   *          min_confidence?: number, plate?: string, review_only?: boolean}} [params]
+   * @returns {Promise<{events: ScanEvent[], total?: number, has_more: boolean,
+   *                    next_cursor: number|null, review_confidence: number}>}
+   */
+  events: (params = {}) => request(`/api/events${withQuery(params)}`),
+
+  /**
+   * @param {number} eventId
+   * @param {{plate: string, reason: string, attendant_id: string, notes?: string}} payload
+   */
+  overrideEvent: (eventId, payload) =>
+    request(`/api/events/${eventId}/override`, { method: "POST", body: payload }),
+
+  /**
+   * @param {number} slotId
+   * @param {{action: 'assign'|'release'|'reassign', plate?: string,
+   *          reason?: string, attendant_id: string, notes?: string}} payload
+   */
+  overrideBay: (slotId, payload) =>
+    request(`/api/bays/${slotId}/override`, { method: "POST", body: payload }),
+
+  /** @param {number} [limit] */
+  audit: (limit = 20) => request(`/api/audit${withQuery({ limit })}`),
+
   /** @returns {Promise<Slot[]>} */
   // @ts-ignore — the API returns slot_source strings; keep it loose at the edge.
   slots: () => request("/api/slots"),
@@ -142,8 +225,13 @@ export const api = {
   /** @returns {Promise<Reservation[]>} */
   reservations: () => request("/api/reservations"),
 
-  /** @returns {Promise<HistoryRecord[]>} */
-  history: () => request("/api/history"),
+  /**
+   * @param {{limit?: number, offset?: number, q?: string, regex?: boolean,
+   *          status?: string, slot?: number, sort?: string, dir?: string}} [params]
+   * @returns {Promise<{records: HistoryRecord[], total: number, has_more: boolean,
+   *                    next_cursor: number|null, page_size: number}>}
+   */
+  history: (params = {}) => request(`/api/history${withQuery(params)}`),
 
   /** @param {string} vehicle */
   book: (vehicle) => request("/api/book", { method: "POST", body: { vehicle } }),

@@ -708,6 +708,10 @@ def get_history():
     query = (request.args.get("q") or "").strip()
     use_regex = request.args.get("regex") in ("1", "true", "yes")
     slot = request.args.get("slot", type=int)
+    offset = max(0, request.args.get("offset", type=int, default=0))
+    sort = (request.args.get("sort") or "").strip().lower()
+    direction = "ASC" if (request.args.get("dir") or "").lower() == "asc" else "DESC"
+    sortable = {"id", "vehicle_number", "slot_number", "status", "booking_time", "exit_time"}
 
     where: list[str] = []
     params: list = []
@@ -738,11 +742,19 @@ def get_history():
 
     clause = f"WHERE {' AND '.join(where)}" if where else ""
 
+    if sort in sortable:
+        # NULLs sink to the bottom for both directions.
+        order = f"({sort} IS NULL), {sort} {direction}, id DESC"
+        page_limit = limit if not (query and use_regex) else 500
+    else:
+        order = "id DESC"
+        page_limit = limit + 1 if not (query and use_regex) else 500
+
     conn = get_db_connection()
     try:
         rows = conn.execute(
-            f"SELECT * FROM parking_history {clause} ORDER BY id DESC LIMIT ?",
-            (*params, limit + 1 if not (query and use_regex) else 500),
+            f"SELECT * FROM parking_history {clause} ORDER BY {order} LIMIT ? OFFSET ?",
+            (*params, page_limit, 0 if (query and use_regex) else offset),
         ).fetchall()
 
         total = conn.execute(
@@ -771,14 +783,18 @@ def get_history():
 
     has_more = len(records) > limit
     page = records[:limit]
+    cursor_mode = sort not in sortable
 
     return jsonify(
         {
             "records": page,
-            "next_cursor": page[-1]["id"] if page and has_more else None,
+            "next_cursor": page[-1]["id"] if page and has_more and cursor_mode else None,
             "has_more": has_more,
             "total": total,
             "page_size": limit,
+            "offset": 0 if cursor_mode else offset,
+            "sorted_by": sort if not cursor_mode else "id",
+            "direction": direction.lower(),
         }
     )
 

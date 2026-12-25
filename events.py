@@ -202,8 +202,16 @@ def query_events(
     max_confidence: float | None = None,
     plate: str | None = None,
     review_only: bool = False,
+    sort: str | None = None,
+    direction: str = "desc",
+    offset: int = 0,
 ) -> dict:
-    """Cursor-paginated, newest first. Cursors are event ids, not offsets."""
+    """Newest first by default, cursor-paginated by id.
+
+    Passing ``sort`` switches to offset pagination ordered by that column —
+    the console needs to sort a triage queue by confidence, and a cursor on
+    ``id`` cannot express that ordering.
+    """
     size = max(1, min(int(limit or DEFAULT_PAGE_SIZE), MAX_PAGE_SIZE))
 
     where: list[str] = []
@@ -234,21 +242,40 @@ def query_events(
         params.append(REVIEW_CONFIDENCE)
 
     clause = f"WHERE {' AND '.join(where)}" if where else ""
+    sortable = {"id", "created_at", "confidence", "latency_ms", "decision", "phase"}
+    order = "id DESC"
+    total = None
+    start = 0
+
+    if sort in sortable:
+        arrow = "ASC" if str(direction).lower() == "asc" else "DESC"
+        # NULLs always sink to the bottom, whatever the direction.
+        order = f"({sort} IS NULL), {sort} {arrow}, id DESC"
+        start = max(0, int(offset or 0))
+        total = conn.execute(
+            f"SELECT COUNT(*) AS n FROM scan_events {clause}", params
+        ).fetchone()["n"]
+
     rows = conn.execute(
-        f"SELECT * FROM scan_events {clause} ORDER BY id DESC LIMIT ?",
-        (*params, size + 1),
+        f"SELECT * FROM scan_events {clause} ORDER BY {order} LIMIT ? OFFSET ?",
+        (*params, size + 1, start),
     ).fetchall()
 
     has_more = len(rows) > size
     page = rows[:size]
 
-    return {
+    payload = {
         "events": [serialize_event(row) for row in page],
-        "next_cursor": page[-1]["id"] if page and has_more else None,
+        "next_cursor": page[-1]["id"] if page and has_more and total is None else None,
         "has_more": has_more,
         "page_size": size,
+        "offset": start,
+        "sorted_by": sort if total is not None else "id",
         "review_confidence": REVIEW_CONFIDENCE,
     }
+    if total is not None:
+        payload["total"] = total
+    return payload
 
 
 def event_by_id(conn: sqlite3.Connection, event_id: int) -> sqlite3.Row | None:

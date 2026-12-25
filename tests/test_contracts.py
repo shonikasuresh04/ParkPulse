@@ -253,7 +253,7 @@ def test_history_returns_paged_object(client, conn):
     conn.commit()
 
     body = client.get("/api/history?limit=2").get_json()
-    assert set(body) == {"records", "next_cursor", "has_more", "total", "page_size"}
+    assert set(body) >= {"records", "next_cursor", "has_more", "total", "page_size"}
     assert body["total"] == 5
     assert len(body["records"]) == 2
     assert body["has_more"] is True
@@ -276,6 +276,40 @@ def test_history_plate_search_is_substring(client, conn):
     body = client.get("/api/history?q=DE44").get_json()
     assert body["total"] == 1
     assert body["records"][0]["vehicle_number"] == "MH12DE4432"
+
+
+def test_history_sorting_switches_to_offset_paging(client, conn):
+    for slot in (3, 1, 2):
+        conn.execute(
+            "INSERT INTO parking_history (vehicle_number, slot_number, booking_time,"
+            " exit_time, status) VALUES (?,?,?,?,?)",
+            (f"KA02MN00{slot}", slot, db_now().replace("Z", ""),
+             db_now().replace("Z", ""), "Completed"),
+        )
+    conn.commit()
+
+    body = client.get("/api/history?sort=slot_number&dir=asc&limit=2").get_json()
+    assert [r["slot_number"] for r in body["records"]] == [1, 2]
+    assert body["sorted_by"] == "slot_number"
+    assert body["total"] == 3
+    assert body["next_cursor"] is None
+
+    page2 = client.get("/api/history?sort=slot_number&dir=asc&limit=2&offset=2").get_json()
+    assert [r["slot_number"] for r in page2["records"]] == [3]
+
+
+def test_events_sort_by_confidence(appmod, conn):
+    import events
+
+    for confidence in (0.42, 0.91, 0.61):
+        events.record_scan(conn, phase="entry", decision="Allocated",
+                           plate_normalized="KA02MN1234", confidence=confidence)
+    conn.commit()
+
+    body = events.query_events(conn, sort="confidence", direction="asc", limit=10)
+    assert [e["confidence"] for e in body["events"]] == [0.42, 0.61, 0.91]
+    assert body["total"] == 3
+    assert body["sorted_by"] == "confidence"
 
 
 # --------------------------------------------------------------------------- #
