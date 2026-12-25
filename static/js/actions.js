@@ -79,6 +79,31 @@ export async function releaseBay(rawVehicle) {
 }
 
 /**
+ * Gate camera scan. The image travels as a data URL; the API decides whether
+ * this is an entry (allocate) or an exit (free + history).
+ * @param {{image: string, phase: 'entry'|'exit'}} payload
+ * @returns {Promise<{ok: boolean, message: string, data?: import('./api.js').ScanResult}>}
+ */
+export async function scanGate(payload) {
+  try {
+    const data = await api.scan(payload);
+    const message = typeof data?.message === "string" ? data.message : "Scan complete.";
+
+    toast(message, {
+      type: "success",
+      hint: data?.phase === "exit" ? "Bay freed · record logged" : "Bay allocated",
+    });
+
+    await refreshLive();
+    return { ok: true, message, data };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Scan failed.";
+    toast(message, { type: "error", hint: "Nothing was changed" });
+    return { ok: false, message };
+  }
+}
+
+/**
  * Cancel a confirmed reservation. The affected bay is dimmed while in flight.
  * @param {number} reservationId
  * @param {number|null} bayId

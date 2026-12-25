@@ -61,6 +61,18 @@
  * @property {string} [recommendation]
  */
 
+/**
+ * @typedef {Object} ScanResult
+ * @property {string} message
+ * @property {'entry'|'exit'} phase
+ * @property {string} [plate]
+ * @property {string} [category]
+ * @property {number} [slot]
+ * @property {number} [plate_confidence]
+ * @property {Record<string, number>} [dims]
+ * @property {Record<string, number>} [timing_ms]
+ */
+
 export class ApiError extends Error {
   /**
    * @param {string} message
@@ -138,6 +150,12 @@ export const api = {
 
   /** @param {string} vehicle */
   release: (vehicle) => request("/api/cancel", { method: "POST", body: { vehicle } }),
+
+  /**
+   * Gate camera scan: plate + vehicle class, then allocate or free a bay.
+   * @param {{image: string, phase: 'entry'|'exit'}} payload
+   */
+  scan: (payload) => request("/api/scan", { method: "POST", body: payload }),
 
   /**
    * @param {{date: string, entry_time: string, exit_time: string}} window

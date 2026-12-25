@@ -7,6 +7,7 @@
 import { refreshBayDialog, wireBayDialog } from "./components/bay-dialog.js";
 import { closeDialog, wireDialogDismissal } from "./components/dialog.js";
 import { wireReleaseDialog } from "./components/release-dialog.js";
+import { openScanDialog, refreshScanDialog, wireScanDialog } from "./components/scan-dialog.js";
 import {
   openReserveDialog,
   refreshReserveDialog,
@@ -188,6 +189,7 @@ function wireChrome() {
   wireBayDialog();
   wireReleaseDialog();
   wireReserveDialog();
+  wireScanDialog();
 
   // Client-side routing for every [data-nav] link.
   document.addEventListener("click", (event) => {
@@ -219,6 +221,12 @@ function wireChrome() {
   document.getElementById("reserveCta")?.addEventListener("click", () => {
     openReserveDialog();
   });
+
+  for (const id of ["scanCta", "scanOpen"]) {
+    document.getElementById(id)?.addEventListener("click", () => {
+      openScanDialog();
+    });
+  }
 
   document.getElementById("refreshBtn")?.addEventListener("click", (event) => {
     const button = event.currentTarget;
@@ -277,6 +285,7 @@ function renderAll() {
 
   refreshBayDialog();
   refreshReserveDialog();
+  refreshScanDialog();
   renderSyncIndicators();
 }
 

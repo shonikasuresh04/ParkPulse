@@ -84,7 +84,7 @@ export function render(s) {
   }
 
   if (s.historyStatus !== "ready" && all.length === 0) {
-    const cell = el("td", { attrs: { colspan: "6" } });
+    const cell = el("td", { attrs: { colspan: "7" } });
     const wrap = el("div", { className: "state" });
     for (let i = 0; i < 3; i += 1) {
       wrap.append(el("span", { className: "skeleton skeleton--line" }));
@@ -137,6 +137,10 @@ export function render(s) {
       el("tr", {}, [
         el("td", { className: "cell-plate", textContent: plateDisplay(record.vehicle_number) }),
         el("td", { className: "cell-num", textContent: `P${String(record.slot_number).padStart(2, "0")}` }),
+        el("td", {
+          className: "cell-muted",
+          textContent: record.vehicle_type ? capitalise(record.vehicle_type) : "—",
+        }),
         el("td", { className: "cell-muted", textContent: stampLabel(record.booking_time) }),
         el("td", { className: "cell-muted", textContent: stampLabel(record.exit_time) }),
         el("td", {}, [
@@ -180,7 +184,7 @@ function filteredRecords(s) {
  * @param {() => void} onAction
  */
 function tableMessage(title, body, actionLabel, onAction) {
-  const cell = el("td", { attrs: { colspan: "6" } });
+  const cell = el("td", { attrs: { colspan: "7" } });
   const wrap = el("div", { className: "state" }, [
     el("p", { className: "state__title", textContent: title }),
     el("p", { className: "state__body", textContent: body }),
@@ -204,11 +208,12 @@ function exportCsv(rows) {
     return;
   }
 
-  const header = ["vehicle_number", "bay", "booked_utc", "released_utc", "status", "released_local"];
+  const header = ["vehicle_number", "bay", "vehicle_class", "booked_utc", "released_utc", "status", "released_local"];
   const lines = rows.map((row) =>
     [
       row.vehicle_number,
       `P${String(row.slot_number).padStart(2, "0")}`,
+      row.vehicle_type ?? "",
       row.booking_time,
       row.exit_time,
       row.status,
@@ -234,6 +239,11 @@ function exportCsv(rows) {
     type: "success",
     hint: "CSV · comma separated",
   });
+}
+
+/** @param {string} value */
+function capitalise(value) {
+  return value.charAt(0).toUpperCase() + value.slice(1);
 }
 
 /** @param {unknown} value */

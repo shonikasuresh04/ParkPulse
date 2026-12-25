@@ -105,6 +105,14 @@
                     </svg>
                 </button>
 
+                <button class="icon-btn" type="button" id="scanCta"
+                        aria-label="Scan a gate photo" title="Scan a gate photo">
+                    <svg viewBox="0 0 16 16" aria-hidden="true">
+                        <path d="M2 5.5V4a1 1 0 0 1 1-1h1.6M14 5.5V4a1 1 0 0 0-1-1h-1.6M2 10.5V12a1 1 0 0 0 1 1h1.6M14 10.5V12a1 1 0 0 1-1 1h-1.6"/>
+                        <circle cx="8" cy="8" r="2.4"/>
+                    </svg>
+                </button>
+
                 <button class="btn btn--outline btn--sm" type="button" id="reserveCta">
                     Reserve a window
                 </button>
@@ -199,6 +207,9 @@
                             </button>
                             <button class="btn btn--outline" type="button" id="releaseOpen">
                                 Release a plate
+                            </button>
+                            <button class="btn btn--ghost" type="button" id="scanOpen">
+                                Scan gate photo
                             </button>
                         </form>
 
@@ -665,6 +676,7 @@
                                 <tr>
                                     <th scope="col">Vehicle</th>
                                     <th scope="col">Bay</th>
+                                    <th scope="col">Class</th>
                                     <th scope="col">Booked</th>
                                     <th scope="col">Released</th>
                                     <th scope="col">Status</th>
@@ -673,7 +685,7 @@
                             </thead>
                             <tbody id="historyBody">
                                 <tr>
-                                    <td colspan="6">
+                                    <td colspan="7">
                                         <div class="state">
                                             <span class="skeleton skeleton--line"></span>
                                             <span class="skeleton skeleton--line"></span>
@@ -788,6 +800,71 @@
         <div class="sheet__foot">
             <button class="btn btn--ghost" type="button" data-close>Cancel</button>
             <button class="btn btn--primary" type="submit" id="releaseSubmit">Release bay</button>
+        </div>
+    </form>
+</dialog>
+
+<!-- ================= GATE SCAN DIALOG ================= -->
+<dialog class="sheet sheet--wide" id="scanDialog" aria-labelledby="scanTitle">
+    <form class="sheet__inner" id="scanForm" novalidate>
+        <div class="sheet__head">
+            <div>
+                <span class="label">Gate · vision</span>
+                <h2 class="sheet__title" id="scanTitle">Scan a vehicle</h2>
+            </div>
+            <button class="icon-btn" type="button" data-close aria-label="Close">
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+            </button>
+        </div>
+
+        <div class="sheet__body">
+            <p class="text-sm muted">
+                One gate photo yields the plate and the vehicle class. Entry allocates a
+                bay by size; exit writes the record and frees the bay.
+            </p>
+
+            <div class="seg" role="group" aria-label="Gate phase">
+                <button class="seg__option" type="button" data-phase="entry" aria-pressed="true">
+                    Entry
+                </button>
+                <button class="seg__option" type="button" data-phase="exit" aria-pressed="false">
+                    Exit
+                </button>
+            </div>
+
+            <label class="dropzone" id="scanDrop" for="scanPhoto">
+                <input class="sr-only" type="file" id="scanPhoto" accept="image/*" capture="environment">
+                <img id="scanPreview" class="dropzone__img" alt="Selected gate photo" hidden>
+                <span class="dropzone__hint" id="scanHint">Choose a gate photo, or drop one here</span>
+            </label>
+
+            <dl class="kv" id="scanReadout" hidden>
+                <dt>Plate</dt>
+                <dd id="scanPlate">—</dd>
+                <dt>Class</dt>
+                <dd id="scanCategory">—</dd>
+                <dt>Bay</dt>
+                <dd id="scanSlot">—</dd>
+                <dt>Read time</dt>
+                <dd id="scanTiming">—</dd>
+            </dl>
+
+            <p class="note note--quiet" id="scanNote">
+                Vehicle class decides the bay tier: large 1–4, medium 5–8, small 9–12.
+                Small vehicles may use a larger bay; never the reverse.
+            </p>
+
+            <p class="field__error" id="scanError" role="alert" hidden></p>
+        </div>
+
+        <div class="sheet__foot sheet__foot--split">
+            <span class="text-xs muted" id="scanFoot">Photos are read once and never stored.</span>
+            <div class="inline-group">
+                <button class="btn btn--ghost" type="button" data-close>Close</button>
+                <button class="btn btn--primary" type="submit" id="scanSubmit" disabled>
+                    Scan photo
+                </button>
+            </div>
         </div>
     </form>
 </dialog>
