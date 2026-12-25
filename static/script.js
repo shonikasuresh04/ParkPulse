@@ -1117,3 +1117,66 @@ initializeApp();
 
 setInterval(updateDashboard, 15000);
 setInterval(loadPrediction, 30000);
+
+
+// CAMERA SCAN (AI VISION)
+const scanPhoto = document.getElementById("scanPhoto");
+const scanPhase = document.getElementById("scanPhase");
+const scanButton = document.getElementById("scanButton");
+const scanResult = document.getElementById("scanResult");
+
+function showScanResult(text, type) {
+    if (!scanResult) return;
+    scanResult.textContent = text;
+    scanResult.className = type ? `message ${type}` : "message";
+}
+
+if (scanButton) {
+    scanButton.addEventListener("click", () => {
+        const file = scanPhoto && scanPhoto.files[0];
+
+        if (!file) {
+            showScanResult("Choose a camera photo first.", "error");
+            return;
+        }
+
+        const reader = new FileReader();
+
+        reader.onload = () => {
+            scanButton.disabled = true;
+            showScanResult("Scanning vehicle…", "");
+
+            fetch("/api/scan", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    image: reader.result,
+                    phase: scanPhase ? scanPhase.value : "entry"
+                })
+            })
+                .then(response =>
+                    response.json().then(body => ({
+                        status: response.status,
+                        body
+                    }))
+                )
+                .then(({ status, body }) => {
+                    showScanResult(
+                        body.message || "Done.",
+                        status < 400 ? "success" : "error"
+                    );
+
+                    if (status < 400) {
+                        if (typeof updateDashboard === "function") updateDashboard();
+                        if (scanPhoto) scanPhoto.value = "";
+                    }
+                })
+                .catch(() => showScanResult("Scan request failed.", "error"))
+                .finally(() => {
+                    scanButton.disabled = false;
+                });
+        };
+
+        reader.readAsDataURL(file);
+    });
+}
