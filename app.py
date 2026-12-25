@@ -1,16 +1,92 @@
+"""ParkPulse — operator console backend.
 
-from flask import Flask, render_template, request, jsonify
-import sqlite3
+Operating rules encoded here:
+  * Storage and API timestamps are UTC; the browser renders site-local time.
+  * Lot geometry (bay count, tiers, timezone) comes from SQLite, never constants.
+  * Every camera decision is persisted as a scan event, failures included.
+  * Human corrections are audited with actor + reason.
+"""
+
+from __future__ import annotations
+
+import json
 import os
-from datetime import datetime, date
+import queue
+import re
+import sqlite3
+import time
+from datetime import date, datetime, timedelta
+
+from flask import (
+    Flask,
+    Response,
+    abort,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    stream_with_context,
+)
+
+import analytics as analytics_engine
+import events as eventlog
+import lot_config
 from ml_model.parking_prediction import predict_parking_demand
+from ml_model.slot_allocation import CATEGORY_TIER
+from timeutil import (
+    DB_FORMAT,
+    iso_utc,
+    local_iso,
+    local_now,
+    local_today,
+    parse_db_utc,
+    parse_hhmm,
+    site_zone,
+    utc_now,
+    window_to_utc,
+)
 
 app = Flask(__name__)
+app.config.update(
+    MAX_CONTENT_LENGTH=16 * 1024 * 1024,  # 16 MB ceiling on any upload
+    JSON_SORT_KEYS=False,
+)
+app.json.sort_keys = False
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATABASE = os.path.join(BASE_DIR, 'database', 'parking.db')
+# PARKPULSE_DB lets tests (and alternate deployments) point at another file.
+DATABASE = os.environ.get("PARKPULSE_DB") or os.path.join(BASE_DIR, "database", "parking.db")
 
-TOTAL_SLOTS = 12
+API_VERSION = "2.0.0"
+STREAM_MAX_SECONDS = 25
+STREAM_HEARTBEAT_SECONDS = 15
+PLATE_MAX_LENGTH = 20
+PLATE_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9 -]{2,19}$")
+OVERRIDE_REASONS = (
+    "Damaged Plate",
+    "Misread",
+    "Foreign Format",
+    "Dirty / Obscured",
+    "Manual Entry",
+)
+
+# Server-rendered views. Each one is a real URL so deep links, refresh and
+# the browser's back button all behave; the client router enhances from here.
+VIEW_TITLES = {
+    "dashboard": "Overview",
+    "events": "Gate review",
+    "history": "Ledger",
+    "analytics": "Analytics",
+}
+
+# Tier ranking: a vehicle may move into an equal or roomier bay, never tighter.
+TIER_RANK = {"small": 1, "medium": 2, "large": 3}
+RETENTION_DAYS = int(os.environ.get("PARKPULSE_RETENTION_DAYS", "30"))
+
+
+# ---------------------------------------------------------------------------
+# Database
+# ---------------------------------------------------------------------------
 
 
 def get_db_connection():
@@ -24,16 +100,19 @@ def create_tables():
     os.makedirs(os.path.dirname(DATABASE), exist_ok=True)
     conn = get_db_connection()
 
-    conn.execute('''
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS bookings (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             vehicle_number TEXT NOT NULL UNIQUE,
             slot_number INTEGER NOT NULL UNIQUE,
             booking_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
-    ''')
+        """
+    )
 
-    conn.execute('''
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS parking_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             vehicle_number TEXT NOT NULL,
@@ -42,9 +121,11 @@ def create_tables():
             exit_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             status TEXT NOT NULL
         )
-    ''')
+        """
+    )
 
-    conn.execute('''
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS reservations (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             vehicle_number TEXT NOT NULL,
@@ -55,602 +136,1982 @@ def create_tables():
             status TEXT NOT NULL DEFAULT 'Confirmed',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
-    ''')
+        """
+    )
 
-    conn.execute('''
+    conn.execute(
+        """
         CREATE INDEX IF NOT EXISTS idx_reservation_slot_time
         ON reservations(reservation_date, slot_number, entry_time, exit_time)
-    ''')
+        """
+    )
+
+    # Camera scan: remember the vehicle category (SUV/sedan/hatchback).
+    for table in ("bookings", "parking_history"):
+        columns = [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
+        if "vehicle_type" not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN vehicle_type TEXT")
+
+    lot_config.ensure_schema(conn)
+    eventlog.ensure_schema(conn)
 
     conn.commit()
     conn.close()
 
 
-def valid_reservation_date(value):
+def current_lot() -> dict:
+    conn = get_db_connection()
     try:
-        selected = date.fromisoformat(value)
-        return selected >= date.today()
+        return lot_config.read_lot(conn)
+    finally:
+        conn.close()
+
+
+def serialise_reservation(row: sqlite3.Row, zone) -> dict:
+    start, end = window_to_utc(
+        row["reservation_date"], row["entry_time"], row["exit_time"], zone
+    )
+    return {
+        "id": row["id"],
+        "vehicle_number": row["vehicle_number"],
+        "slot_number": row["slot_number"],
+        "reservation_date": row["reservation_date"],
+        "entry_time": row["entry_time"],
+        "exit_time": row["exit_time"],
+        "status": row["status"],
+        "starts_at": start.strftime("%Y-%m-%dT%H:%M:%SZ") if start else None,
+        "ends_at": end.strftime("%Y-%m-%dT%H:%M:%SZ") if end else None,
+        "created_at": iso_utc(row["created_at"]),
+        "created_at_local": local_iso(row["created_at"]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+
+
+def normalise_plate(value) -> str:
+    return re.sub(r"\s+", "", str(value or "")).upper()[:PLATE_MAX_LENGTH]
+
+
+def plate_is_valid(plate: str) -> bool:
+    return bool(plate) and bool(PLATE_PATTERN.match(plate))
+
+
+def valid_reservation_date(value, zone) -> bool:
+    try:
+        return date.fromisoformat(value) >= local_today(zone)
     except (ValueError, TypeError):
         return False
 
 
-def valid_time(value):
-    try:
-        datetime.strptime(value, "%H:%M")
-        return True
-    except (ValueError, TypeError):
-        return False
+def validate_window(date_value, entry, exit_time, zone):
+    """Return an error message, or None when the local window is bookable."""
+    if not valid_reservation_date(date_value, zone):
+        return "Select a valid reservation date."
+
+    entry_clock = parse_hhmm(entry)
+    exit_clock = parse_hhmm(exit_time)
+
+    if not entry_clock or not exit_clock:
+        return "Enter valid entry and exit times."
+
+    if entry_clock >= exit_clock:
+        return "Exit time must be later than entry time."
+
+    if date_value == local_today(zone).isoformat():
+        now_local = local_now(zone)
+        if entry_clock < now_local.time().replace(second=0, microsecond=0):
+            return "Entry time cannot be in the past."
+
+    return None
 
 
-def get_current_occupancy():
-    today = date.today().isoformat()
-    now = datetime.now().strftime("%H:%M")
-
-    conn = get_db_connection()
-
-    quick_bookings = conn.execute('''
-        SELECT slot_number, vehicle_number
-        FROM bookings
-    ''').fetchall()
-
-    active_reservations = conn.execute('''
-        SELECT slot_number, vehicle_number
-        FROM reservations
-        WHERE reservation_date = ?
-          AND status = 'Confirmed'
-          AND entry_time <= ?
-          AND exit_time > ?
-    ''', (today, now, now)).fetchall()
-
-    conn.close()
-
-    occupied = {}
-
-    for booking in quick_bookings:
-        occupied[booking['slot_number']] = {
-            'vehicle': booking['vehicle_number'],
-            'source': 'Immediate Booking'
-        }
-
-    for reservation in active_reservations:
-        slot = reservation['slot_number']
-
-        if slot not in occupied:
-            occupied[slot] = {
-                'vehicle': reservation['vehicle_number'],
-                'source': 'Active Reservation'
-            }
-
-    return occupied
+# ---------------------------------------------------------------------------
+# Occupancy (UTC boundaries, local-authored windows)
+# ---------------------------------------------------------------------------
 
 
-def get_next_reservations():
-    today = date.today().isoformat()
-    now = datetime.now().strftime("%H:%M")
+def active_reservations(conn, zone, now_utc) -> dict[int, sqlite3.Row]:
+    """Reservations whose local window contains *now*, keyed by bay."""
+    today = now_utc.astimezone(zone).date().isoformat()
+    rows = conn.execute(
+        """
+        SELECT * FROM reservations
+        WHERE status = 'Confirmed' AND reservation_date = ?
+        """,
+        (today,),
+    ).fetchall()
 
-    conn = get_db_connection()
-
-    rows = conn.execute('''
-        SELECT *
-        FROM reservations
-        WHERE status = 'Confirmed'
-          AND (
-              reservation_date > ?
-              OR (
-                  reservation_date = ?
-                  AND exit_time > ?
-              )
-          )
-        ORDER BY reservation_date ASC, entry_time ASC
-    ''', (today, today, now)).fetchall()
-
-    conn.close()
-
-    next_reservations = {}
-
+    active: dict[int, sqlite3.Row] = {}
     for row in rows:
-        slot = row['slot_number']
+        start, end = window_to_utc(
+            row["reservation_date"], row["entry_time"], row["exit_time"], zone
+        )
+        if start and end and start <= now_utc < end:
+            active[row["slot_number"]] = row
+    return active
 
-        if slot not in next_reservations:
-            next_reservations[slot] = dict(row)
 
-    return next_reservations
+def upcoming_reservations(conn, zone, now_utc) -> dict[int, sqlite3.Row]:
+    """The next still-relevant hold per bay, keyed by bay."""
+    today = now_utc.astimezone(zone).date().isoformat()
+    rows = conn.execute(
+        """
+        SELECT * FROM reservations
+        WHERE status = 'Confirmed' AND reservation_date >= ?
+        ORDER BY reservation_date ASC, entry_time ASC
+        """,
+        (today,),
+    ).fetchall()
+
+    upcoming: dict[int, sqlite3.Row] = {}
+    for row in rows:
+        _, end = window_to_utc(
+            row["reservation_date"], row["entry_time"], row["exit_time"], zone
+        )
+        if not end or end <= now_utc:
+            continue
+        upcoming.setdefault(row["slot_number"], row)
+    return upcoming
 
 
-@app.route('/')
+def bookings_by_slot(conn) -> dict[int, sqlite3.Row]:
+    rows = conn.execute(
+        "SELECT slot_number, vehicle_number, vehicle_type, booking_time FROM bookings"
+    ).fetchall()
+    return {row["slot_number"]: row for row in rows}
+
+
+# ---------------------------------------------------------------------------
+# Views
+# ---------------------------------------------------------------------------
+
+
+@app.route("/")
 def home():
-    return render_template('index.html')
+    return render_template(
+        "index.html", view="dashboard", title=VIEW_TITLES["dashboard"]
+    )
 
 
-@app.route('/api/slots', methods=['GET'])
+@app.route("/<view_name>")
+def view_page(view_name):
+    if view_name == "parking":  # retired route, folded into the overview hub
+        return redirect("/", code=302)
+    if view_name == "dashboard":
+        return redirect("/", code=302)
+    if view_name not in VIEW_TITLES:
+        abort(404)
+    return render_template(
+        "index.html", view=view_name, title=VIEW_TITLES[view_name]
+    )
+
+
+# ---------------------------------------------------------------------------
+# Lot + bays
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/lot")
+def get_lot():
+    lot = current_lot()
+    return jsonify(
+        {
+            "name": lot["name"],
+            "total_slots": lot["total_slots"],
+            "timezone": lot["timezone"],
+            "tier_counts": lot["tier_counts"],
+            "bays": lot["bays"],
+            "updated_at": iso_utc(lot["updated_at"]),
+            "server_time": iso_utc(utc_now()),
+        }
+    )
+
+
+@app.get("/api/slots")
 def get_slots():
-    occupied = get_current_occupancy()
-    next_reservations = get_next_reservations()
+    lot = current_lot()
+    zone = site_zone(lot["timezone"])
+    now = utc_now()
+
+    conn = get_db_connection()
+    try:
+        bookings = bookings_by_slot(conn)
+        active = active_reservations(conn, zone, now)
+        upcoming = upcoming_reservations(conn, zone, now)
+        tags = eventlog.watchlist_map(conn)
+    finally:
+        conn.close()
 
     slots = []
+    for bay in lot["bays"]:
+        slot = bay["id"]
+        booking = bookings.get(slot)
+        held = active.get(slot)
+        reservation = upcoming.get(slot) or held
 
-    for i in range(1, TOTAL_SLOTS + 1):
-        current = occupied.get(i)
-        reservation = next_reservations.get(i)
+        occupied = booking is not None or held is not None
+        vehicle = ""
+        source = ""
+        vehicle_type = None
 
-        slots.append({
-            'id': i,
-            'occupied': current is not None,
-            'vehicle': current['vehicle'] if current else '',
-            'source': current['source'] if current else '',
-            'reservation': reservation,
-            'reserved': reservation is not None
-        })
+        if booking is not None:
+            vehicle = booking["vehicle_number"]
+            source = "Immediate Booking"
+            vehicle_type = booking["vehicle_type"]
+        elif held is not None:
+            vehicle = held["vehicle_number"]
+            source = "Active Reservation"
+
+        started = parse_db_utc(booking["booking_time"]) if booking is not None else None
+        occupied_for = (
+            max(0, int((now - started).total_seconds() // 60)) if started else None
+        )
+
+        slots.append(
+            {
+                "id": slot,
+                "label": bay["label"],
+                "tier": bay["tier"],
+                "occupied": occupied,
+                "vehicle": vehicle,
+                "source": source,
+                "vehicle_type": vehicle_type,
+                "reservation": serialise_reservation(reservation, zone) if reservation else None,
+                "reserved": reservation is not None,
+                "booking_time": iso_utc(booking["booking_time"]) if booking else None,
+                "occupied_for_minutes": occupied_for,
+                "watchlist_tag": tags.get(vehicle) if vehicle else None,
+            }
+        )
 
     return jsonify(slots)
 
 
-@app.route('/api/book', methods=['POST'])
+# ---------------------------------------------------------------------------
+# Immediate bookings
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/book")
 def book_slot():
     data = request.get_json(silent=True) or {}
-    vehicle = data.get('vehicle', '').strip().upper()
+    vehicle = normalise_plate(data.get("vehicle"))
 
     if not vehicle:
-        return jsonify({'message': 'Enter a vehicle number.'}), 400
+        return jsonify({"message": "Enter a vehicle number."}), 400
+
+    lot = current_lot()
+    zone = site_zone(lot["timezone"])
+    now = utc_now()
 
     conn = get_db_connection()
-
     try:
         conn.execute("BEGIN IMMEDIATE")
 
         existing = conn.execute(
-            'SELECT id FROM bookings WHERE vehicle_number = ?',
-            (vehicle,)
+            "SELECT id FROM bookings WHERE vehicle_number = ?", (vehicle,)
         ).fetchone()
-
         if existing:
             conn.rollback()
-            return jsonify({
-                'message': 'This vehicle already has a booking.'
-            }), 400
+            return jsonify({"message": "This vehicle already has a booking."}), 400
 
-        now = datetime.now().strftime("%H:%M")
-        today = date.today().isoformat()
+        occupied = set(bookings_by_slot(conn))
+        occupied |= set(active_reservations(conn, zone, now))
 
-        active = conn.execute('''
-            SELECT DISTINCT slot_number
-            FROM reservations
-            WHERE reservation_date = ?
-              AND status = 'Confirmed'
-              AND entry_time <= ?
-              AND exit_time > ?
-        ''', (today, now, now)).fetchall()
-
-        reserved_now = {row['slot_number'] for row in active}
-
-        quick = conn.execute(
-            'SELECT slot_number FROM bookings'
-        ).fetchall()
-
-        occupied_slots = (
-            {row['slot_number'] for row in quick}
-            | reserved_now
+        available = next(
+            (slot for slot in range(1, lot["total_slots"] + 1) if slot not in occupied),
+            None,
         )
-
-        available_slot = next(
-            (
-                i for i in range(1, TOTAL_SLOTS + 1)
-                if i not in occupied_slots
-            ),
-            None
-        )
-
-        if available_slot is None:
+        if available is None:
             conn.rollback()
-            return jsonify({'message': 'Parking is full.'}), 400
+            return jsonify({"message": "Parking is full."}), 400
 
-        conn.execute('''
-            INSERT INTO bookings (vehicle_number, slot_number)
-            VALUES (?, ?)
-        ''', (vehicle, available_slot))
-
+        conn.execute(
+            "INSERT INTO bookings (vehicle_number, slot_number) VALUES (?, ?)",
+            (vehicle, available),
+        )
         conn.commit()
-
-        return jsonify({
-            'message': f'Booking successful! Your slot is {available_slot}.'
-        })
+        return jsonify(
+            {
+                "message": f"Booking successful! Your slot is {available}.",
+                "slot_number": available,
+                "vehicle": vehicle,
+            }
+        )
 
     except sqlite3.Error:
         conn.rollback()
         app.logger.exception("Immediate booking failed")
-        return jsonify({
-            'message': 'Could not complete booking. Please try again.'
-        }), 500
-
+        return jsonify({"message": "Could not complete booking. Please try again."}), 500
     finally:
         conn.close()
 
 
-@app.route('/api/cancel', methods=['POST'])
+@app.post("/api/cancel")
 def cancel_booking():
     data = request.get_json(silent=True) or {}
-    vehicle = data.get('vehicle', '').strip().upper()
+    vehicle = normalise_plate(data.get("vehicle"))
 
     if not vehicle:
-        return jsonify({'message': 'Enter a vehicle number.'}), 400
+        return jsonify({"message": "Enter a vehicle number."}), 400
 
     conn = get_db_connection()
-
     try:
         conn.execute("BEGIN IMMEDIATE")
-
-        booking = conn.execute('''
-            SELECT *
-            FROM bookings
-            WHERE vehicle_number = ?
-        ''', (vehicle,)).fetchone()
+        booking = conn.execute(
+            "SELECT * FROM bookings WHERE vehicle_number = ?", (vehicle,)
+        ).fetchone()
 
         if booking is None:
             conn.rollback()
-            return jsonify({
-                'message': 'No booking found for this vehicle.'
-            }), 404
-
-        conn.execute('''
-            INSERT INTO parking_history
-            (vehicle_number, slot_number, booking_time, status)
-            VALUES (?, ?, ?, ?)
-        ''', (
-            booking['vehicle_number'],
-            booking['slot_number'],
-            booking['booking_time'],
-            'Cancelled'
-        ))
+            return jsonify({"message": "No booking found for this vehicle."}), 404
 
         conn.execute(
-            'DELETE FROM bookings WHERE vehicle_number = ?',
-            (vehicle,)
+            """
+            INSERT INTO parking_history
+            (vehicle_number, slot_number, booking_time, status, vehicle_type)
+            VALUES (?, ?, ?, 'Cancelled', ?)
+            """,
+            (
+                booking["vehicle_number"],
+                booking["slot_number"],
+                booking["booking_time"],
+                booking["vehicle_type"],
+            ),
         )
-
+        conn.execute("DELETE FROM bookings WHERE vehicle_number = ?", (vehicle,))
         conn.commit()
 
-        return jsonify({
-            'message': f'Booking cancelled for {vehicle}.'
-        })
+        return jsonify({"message": f"Booking cancelled for {vehicle}."})
 
     except sqlite3.Error:
         conn.rollback()
         app.logger.exception("Immediate cancellation failed")
-        return jsonify({
-            'message': 'Could not cancel booking.'
-        }), 500
-
+        return jsonify({"message": "Could not cancel booking."}), 500
     finally:
         conn.close()
 
 
-@app.route('/api/reservations/availability', methods=['POST'])
+# ---------------------------------------------------------------------------
+# Reservations
+# ---------------------------------------------------------------------------
+
+
+def busy_slots(conn, date_value, entry, exit_time, zone, today_iso, now) -> set[int]:
+    """Bays unavailable for a local window: overlapping holds + live bookings."""
+    rows = conn.execute(
+        """
+        SELECT slot_number FROM reservations
+        WHERE reservation_date = ? AND status = 'Confirmed'
+          AND entry_time < ? AND exit_time > ?
+        """,
+        (date_value, exit_time, entry),
+    ).fetchall()
+
+    busy = {row["slot_number"] for row in rows}
+
+    if date_value == today_iso:
+        busy |= set(bookings_by_slot(conn))
+        del now  # kept for signature clarity; bookings have no end time yet
+
+    return busy
+
+
+@app.post("/api/reservations/availability")
 def check_reservation_availability():
     data = request.get_json(silent=True) or {}
+    lot = current_lot()
+    zone = site_zone(lot["timezone"])
+    now = utc_now()
 
-    reservation_date = data.get('date', '')
-    entry_time = data.get('entry_time', '')
-    exit_time = data.get('exit_time', '')
+    date_value = str(data.get("date", ""))
+    entry = str(data.get("entry_time", ""))
+    exit_time = str(data.get("exit_time", ""))
 
-    if not valid_reservation_date(reservation_date):
-        return jsonify({'message': 'Select a valid reservation date.'}), 400
-
-    if not valid_time(entry_time) or not valid_time(exit_time):
-        return jsonify({'message': 'Enter valid entry and exit times.'}), 400
-
-    if entry_time >= exit_time:
-        return jsonify({
-            'message': 'Exit time must be later than entry time.'
-        }), 400
-
-    if reservation_date == date.today().isoformat():
-        if entry_time < datetime.now().strftime("%H:%M"):
-            return jsonify({
-                'message': 'Entry time cannot be in the past.'
-            }), 400
+    error = validate_window(date_value, entry, exit_time, zone)
+    if error:
+        return jsonify({"message": error}), 400
 
     conn = get_db_connection()
-
     try:
-        reserved = conn.execute('''
-            SELECT slot_number
-            FROM reservations
-            WHERE reservation_date = ?
-              AND status = 'Confirmed'
-              AND entry_time < ?
-              AND exit_time > ?
-        ''', (reservation_date, exit_time, entry_time)).fetchall()
-
-        reserved_slots = {row['slot_number'] for row in reserved}
-
-        if reservation_date == date.today().isoformat():
-            quick_bookings = conn.execute('''
-                SELECT slot_number FROM bookings
-            ''').fetchall()
-
-            reserved_slots.update(
-                row['slot_number'] for row in quick_bookings
-            )
-
-        available_slots = [
-            i for i in range(1, TOTAL_SLOTS + 1)
-            if i not in reserved_slots
-        ]
-
-        return jsonify({
-            'available_slots': available_slots,
-            'message': (
-                'Available slots found.'
-                if available_slots
-                else 'No slots available for this time period.'
-            )
-        })
-
+        busy = busy_slots(
+            conn, date_value, entry, exit_time, zone, local_today(zone).isoformat(), now
+        )
     finally:
         conn.close()
 
+    available = [
+        slot for slot in range(1, lot["total_slots"] + 1) if slot not in busy
+    ]
 
-@app.route('/api/reservations/book', methods=['POST'])
+    return jsonify(
+        {
+            "available_slots": available,
+            "total_slots": lot["total_slots"],
+            "message": (
+                "Available slots found."
+                if available
+                else "No slots available for this time period."
+            ),
+        }
+    )
+
+
+@app.post("/api/reservations/book")
 def create_reservation():
     data = request.get_json(silent=True) or {}
+    lot = current_lot()
+    zone = site_zone(lot["timezone"])
 
-    vehicle = data.get('vehicle', '').strip().upper()
-    reservation_date = data.get('date', '')
-    entry_time = data.get('entry_time', '')
-    exit_time = data.get('exit_time', '')
-    slot_number = data.get('slot_number')
+    vehicle = normalise_plate(data.get("vehicle"))
+    date_value = str(data.get("date", ""))
+    entry = str(data.get("entry_time", ""))
+    exit_time = str(data.get("exit_time", ""))
 
     if not vehicle:
-        return jsonify({'message': 'Enter a vehicle number.'}), 400
+        return jsonify({"message": "Enter a vehicle number."}), 400
 
-    if not valid_reservation_date(reservation_date):
-        return jsonify({'message': 'Select a valid reservation date.'}), 400
-
-    if not valid_time(entry_time) or not valid_time(exit_time):
-        return jsonify({'message': 'Enter valid entry and exit times.'}), 400
-
-    if entry_time >= exit_time:
-        return jsonify({
-            'message': 'Exit time must be later than entry time.'
-        }), 400
-
-    if reservation_date == date.today().isoformat():
-        if entry_time < datetime.now().strftime("%H:%M"):
-            return jsonify({
-                'message': 'Entry time cannot be in the past.'
-            }), 400
+    error = validate_window(date_value, entry, exit_time, zone)
+    if error:
+        return jsonify({"message": error}), 400
 
     try:
-        slot_number = int(slot_number)
+        slot_number = int(data.get("slot_number"))
     except (ValueError, TypeError):
-        return jsonify({'message': 'Select a valid parking slot.'}), 400
+        return jsonify({"message": "Select a valid parking slot."}), 400
 
-    if not 1 <= slot_number <= TOTAL_SLOTS:
-        return jsonify({'message': 'Invalid parking slot.'}), 400
+    if not 1 <= slot_number <= lot["total_slots"]:
+        return jsonify({"message": "Invalid parking slot."}), 400
 
     conn = get_db_connection()
-
     try:
         conn.execute("BEGIN IMMEDIATE")
 
-        conflict = conn.execute('''
-            SELECT id
-            FROM reservations
-            WHERE reservation_date = ?
-              AND slot_number = ?
-              AND status = 'Confirmed'
-              AND entry_time < ?
-              AND exit_time > ?
-        ''', (reservation_date, slot_number, exit_time, entry_time)).fetchone()
-
+        conflict = conn.execute(
+            """
+            SELECT id FROM reservations
+            WHERE reservation_date = ? AND slot_number = ? AND status = 'Confirmed'
+              AND entry_time < ? AND exit_time > ?
+            """,
+            (date_value, slot_number, exit_time, entry),
+        ).fetchone()
         if conflict:
             conn.rollback()
-            return jsonify({
-                'message': 'This slot is already reserved during that time.'
-            }), 409
+            return jsonify(
+                {"message": "This slot is already reserved during that time."}
+            ), 409
 
-        if reservation_date == date.today().isoformat():
-            quick_conflict = conn.execute('''
-                SELECT id
-                FROM bookings
-                WHERE slot_number = ?
-            ''', (slot_number,)).fetchone()
-
-            if quick_conflict:
+        if date_value == local_today(zone).isoformat():
+            if slot_number in bookings_by_slot(conn):
                 conn.rollback()
-                return jsonify({
-                    'message': 'This slot is currently occupied by an immediate booking.'
-                }), 409
+                return jsonify(
+                    {
+                        "message": "This slot is currently occupied by an immediate booking."
+                    }
+                ), 409
 
-        conn.execute('''
+        conn.execute(
+            """
             INSERT INTO reservations
-            (
-                vehicle_number,
-                slot_number,
-                reservation_date,
-                entry_time,
-                exit_time,
-                status
-            )
+            (vehicle_number, slot_number, reservation_date, entry_time, exit_time, status)
             VALUES (?, ?, ?, ?, ?, 'Confirmed')
-        ''', (
-            vehicle,
-            slot_number,
-            reservation_date,
-            entry_time,
-            exit_time
-        ))
-
+            """,
+            (vehicle, slot_number, date_value, entry, exit_time),
+        )
         conn.commit()
 
-        return jsonify({
-            'message': f'Reservation confirmed! Your slot is P{slot_number}.',
-            'slot_number': slot_number
-        })
+        return jsonify(
+            {
+                "message": f"Reservation confirmed! Your slot is P{slot_number}.",
+                "slot_number": slot_number,
+            }
+        )
 
     except sqlite3.Error:
         conn.rollback()
         app.logger.exception("Reservation failed")
-        return jsonify({
-            'message': 'Could not complete reservation. Please try again.'
-        }), 500
-
+        return jsonify({"message": "Could not complete reservation. Please try again."}), 500
     finally:
         conn.close()
 
 
-@app.route('/api/reservations', methods=['GET'])
+@app.get("/api/reservations")
 def get_reservations():
+    lot = current_lot()
+    zone = site_zone(lot["timezone"])
+
+    status = request.args.get("status")
+    date_from = request.args.get("from")
+    date_to = request.args.get("to")
+
+    where = []
+    params: list = []
+    if status:
+        where.append("status = ?")
+        params.append(status)
+    if date_from:
+        where.append("reservation_date >= ?")
+        params.append(date_from)
+    if date_to:
+        where.append("reservation_date <= ?")
+        params.append(date_to)
+
+    clause = f"WHERE {' AND '.join(where)}" if where else ""
+
     conn = get_db_connection()
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT * FROM reservations {clause}
+            ORDER BY reservation_date DESC, entry_time DESC
+            """,
+            params,
+        ).fetchall()
+    finally:
+        conn.close()
 
-    reservations = conn.execute('''
-        SELECT *
-        FROM reservations
-        ORDER BY reservation_date DESC, entry_time DESC
-    ''').fetchall()
-
-    conn.close()
-
-    return jsonify([dict(row) for row in reservations])
+    return jsonify([serialise_reservation(row, zone) for row in rows])
 
 
-@app.route('/api/reservations/cancel', methods=['POST'])
+@app.post("/api/reservations/cancel")
 def cancel_reservation():
     data = request.get_json(silent=True) or {}
 
     try:
-        reservation_id = int(data.get('reservation_id'))
+        reservation_id = int(data.get("reservation_id"))
     except (ValueError, TypeError):
-        return jsonify({'message': 'Invalid reservation ID.'}), 400
+        return jsonify({"message": "Invalid reservation ID."}), 400
 
     conn = get_db_connection()
-
     try:
         conn.execute("BEGIN IMMEDIATE")
-
-        reservation = conn.execute('''
-            SELECT *
-            FROM reservations
-            WHERE id = ? AND status = 'Confirmed'
-        ''', (reservation_id,)).fetchone()
+        reservation = conn.execute(
+            "SELECT * FROM reservations WHERE id = ? AND status = 'Confirmed'",
+            (reservation_id,),
+        ).fetchone()
 
         if reservation is None:
             conn.rollback()
-            return jsonify({
-                'message': 'Reservation not found or already cancelled.'
-            }), 404
+            return jsonify({"message": "Reservation not found or already cancelled."}), 404
 
-        conn.execute('''
-            UPDATE reservations
-            SET status = 'Cancelled'
-            WHERE id = ?
-        ''', (reservation_id,))
-
+        conn.execute(
+            "UPDATE reservations SET status = 'Cancelled' WHERE id = ?",
+            (reservation_id,),
+        )
         conn.commit()
-
-        return jsonify({
-            'message': 'Reservation cancelled successfully.'
-        })
+        return jsonify({"message": "Reservation cancelled successfully."})
 
     except sqlite3.Error:
         conn.rollback()
         app.logger.exception("Reservation cancellation failed")
-        return jsonify({
-            'message': 'Could not cancel reservation.'
-        }), 500
+        return jsonify({"message": "Could not cancel reservation."}), 500
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Ledger (cursor paginated)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/history")
+def get_history():
+    limit = min(max(int(request.args.get("limit", 50)), 1), 200)
+    before = request.args.get("before", type=int)
+    status = (request.args.get("status") or "all").lower()
+    query = (request.args.get("q") or "").strip()
+    use_regex = request.args.get("regex") in ("1", "true", "yes")
+    slot = request.args.get("slot", type=int)
+    offset = max(0, request.args.get("offset", type=int, default=0))
+    sort = (request.args.get("sort") or "").strip().lower()
+    direction = "ASC" if (request.args.get("dir") or "").lower() == "asc" else "DESC"
+    sortable = {"id", "vehicle_number", "slot_number", "status", "booking_time", "exit_time"}
+
+    where: list[str] = []
+    params: list = []
+
+    if before:
+        where.append("id < ?")
+        params.append(before)
+    if status == "cancelled":
+        where.append("status = 'Cancelled'")
+    elif status == "completed":
+        where.append("status <> 'Cancelled'")
+    if slot:
+        where.append("slot_number = ?")
+        params.append(slot)
+
+    if query:
+        if use_regex and len(query) <= 80:
+            # Operator convenience: validated Python regex, capped length.
+            try:
+                pattern = re.compile(query, re.IGNORECASE)
+            except re.error:
+                return jsonify({"message": "Invalid regular expression."}), 400
+            where.append("vehicle_number LIKE ?")
+            params.append("%")  # coarse SQL prefilter; refined in Python below
+        else:
+            where.append("UPPER(vehicle_number) LIKE ?")
+            params.append(f"%{query.upper()}%")
+
+    clause = f"WHERE {' AND '.join(where)}" if where else ""
+
+    if sort in sortable:
+        # NULLs sink to the bottom for both directions.
+        order = f"({sort} IS NULL), {sort} {direction}, id DESC"
+        page_limit = limit if not (query and use_regex) else 500
+    else:
+        order = "id DESC"
+        page_limit = limit + 1 if not (query and use_regex) else 500
+
+    conn = get_db_connection()
+    try:
+        rows = conn.execute(
+            f"SELECT * FROM parking_history {clause} ORDER BY {order} LIMIT ? OFFSET ?",
+            (*params, page_limit, 0 if (query and use_regex) else offset),
+        ).fetchall()
+
+        total = conn.execute(
+            f"SELECT COUNT(*) AS n FROM parking_history {clause}", params
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+
+    records = []
+    for row in rows:
+        if query and use_regex and not pattern.search(row["vehicle_number"]):
+            continue
+        records.append(
+            {
+                "id": row["id"],
+                "vehicle_number": row["vehicle_number"],
+                "slot_number": row["slot_number"],
+                "vehicle_type": row["vehicle_type"],
+                "status": row["status"],
+                "booked_at": iso_utc(row["booking_time"]),
+                "released_at": iso_utc(row["exit_time"]),
+                "booked_at_local": local_iso(row["booking_time"]),
+                "released_at_local": local_iso(row["exit_time"]),
+            }
+        )
+
+    has_more = len(records) > limit
+    page = records[:limit]
+    cursor_mode = sort not in sortable
+
+    return jsonify(
+        {
+            "records": page,
+            "next_cursor": page[-1]["id"] if page and has_more and cursor_mode else None,
+            "has_more": has_more,
+            "total": total,
+            "page_size": limit,
+            "offset": 0 if cursor_mode else offset,
+            "sorted_by": sort if not cursor_mode else "id",
+            "direction": direction.lower(),
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# Analytics + forecast
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/analytics")
+def get_analytics():
+    lot = current_lot()
+    days = min(max(int(request.args.get("days", 7)), 1), 90)
+
+    conn = get_db_connection()
+    try:
+        payload = analytics_engine.build_analytics(conn, lot, days=days)
+    finally:
+        conn.close()
+
+    return jsonify(payload)
+
+
+@app.get("/api/prediction")
+def get_prediction():
+    lot = current_lot()
+    prediction = predict_parking_demand(
+        db_path=DATABASE,
+        timezone_name=lot["timezone"],
+        capacity=lot["total_slots"],
+    )
+
+    if not isinstance(prediction, dict):
+        return jsonify(
+            {
+                "success": False,
+                "message": prediction,
+                "capacity": lot["total_slots"],
+                "timezone": lot["timezone"],
+            }
+        )
+
+    return jsonify(
+        {
+            "success": True,
+            "predicted_demand": prediction["hourly_predictions"],
+            "peak_hour": prediction["peak_hour"],
+            "peak_demand": prediction["peak_demand"],
+            "peak_hour_formatted": prediction["peak_hour_formatted"],
+            "demand_level": prediction["demand_level"],
+            "quietest_hour": prediction["quietest_hour"],
+            "quietest_hour_formatted": prediction["quietest_hour_formatted"],
+            "recommendation": prediction["recommendation"],
+            "sample_size": prediction["sample_size"],
+            "capacity": prediction["capacity"],
+            "timezone": prediction["timezone"],
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# Camera scan
+# ---------------------------------------------------------------------------
+
+
+def _decode_image(payload):
+    import base64 as _base64
+
+    import cv2
+    import numpy as np
+
+    raw = payload.get("image") or ""
+    if "," in raw:
+        raw = raw.split(",", 1)[1]
+    try:
+        buf = np.frombuffer(_base64.b64decode(raw), dtype=np.uint8)
+    except Exception:
+        return None
+    if buf.size == 0:
+        return None
+    return cv2.imdecode(buf, cv2.IMREAD_COLOR)
+
+
+def _publish(event_row, conn=None) -> None:
+    if event_row is None:
+        return
+    payload = eventlog.serialize_event(event_row)
+    plate = payload.get("plate_normalized") or payload.get("plate_raw")
+
+    if plate and conn is not None:
+        payload["watchlist_tag"] = eventlog.tag_for(conn, plate)
+    elif plate:
+        watch_conn = get_db_connection()
+        try:
+            payload["watchlist_tag"] = eventlog.tag_for(watch_conn, plate)
+        finally:
+            watch_conn.close()
+
+    eventlog.BROKER.publish({"type": "scan_event", "event": payload})
+
+
+def _log_failure(conn, *, phase, reason, plate_raw=None, confidence=None, latency=None):
+    event_id = eventlog.record_scan(
+        conn,
+        phase=phase,
+        decision="Failed",
+        plate_raw=plate_raw,
+        confidence=confidence,
+        latency_ms=latency,
+        reason=reason,
+    )
+    row = eventlog.event_by_id(conn, event_id)
+    if row:
+        _publish(row, conn)
+
+
+@app.post("/api/scan")
+def scan_vehicle():
+    data = request.get_json(silent=True) or {}
+    phase = data.get("phase", "entry")
+    actor = (data.get("attendant_id") or "").strip()[:40] or None
+
+    if phase not in ("entry", "exit"):
+        return jsonify({"message": "phase must be 'entry' or 'exit'."}), 400
+
+    lot = current_lot()
+    zone = site_zone(lot["timezone"])
+    now = utc_now()
+
+    conn = get_db_connection()
+    try:
+        img = _decode_image(data)
+        if img is None:
+            _log_failure(conn, phase=phase, reason="unreadable_image")
+            return jsonify({"message": "Could not read the attached photo."}), 400
+
+        try:
+            from ml_model.vision.config import VisionError
+            from ml_model.vision.pipeline import process_frame
+        except ImportError as exc:
+            _log_failure(conn, phase=phase, reason="vision_unavailable")
+            return jsonify(
+                {
+                    "message": "Vision dependencies are not installed. Run: pip install -r requirements.txt",
+                    "detail": str(exc),
+                }
+            ), 503
+
+        try:
+            result = process_frame(img)
+        except VisionError as exc:
+            _log_failure(conn, phase=phase, reason=str(exc)[:200])
+            return jsonify({"message": str(exc)}), 503
+        except Exception:
+            app.logger.exception("Camera scan failed")
+            _log_failure(conn, phase=phase, reason="pipeline_exception")
+            return jsonify({"message": "Scan failed. Please try again."}), 500
+
+        vehicles = result.get("vehicles") or []
+
+        if not vehicles:
+            _log_failure(conn, phase=phase, reason="no_vehicle_detected")
+            return jsonify(
+                {
+                    "message": "No vehicle detected. Move closer to the camera or improve the lighting."
+                }
+            ), 422
+
+        chosen_index = data.get("vehicle_index")
+        if len(vehicles) > 1 and chosen_index is None:
+            candidates = []
+            for index, candidate in enumerate(vehicles):
+                plate_info = candidate.get("plate") or {}
+                candidates.append(
+                    {
+                        "index": index,
+                        "category": candidate.get("category"),
+                        "plate": plate_info.get("text") or "",
+                        "confidence": plate_info.get("confidence"),
+                        "dims": candidate.get("dims"),
+                    }
+                )
+            _log_failure(conn, phase=phase, reason="multiple_vehicles")
+            return (
+                jsonify(
+                    {
+                        "message": f"{len(vehicles)} vehicles in frame. Choose the one at the barrier.",
+                        "needs_choice": True,
+                        "candidates": candidates,
+                    }
+                ),
+                409,
+            )
+
+        try:
+            index = int(chosen_index) if chosen_index is not None else 0
+        except (TypeError, ValueError):
+            index = 0
+
+        vehicle = vehicles[max(0, min(index, len(vehicles) - 1))]
+        category = vehicle["category"]
+        plate_info = vehicle["plate"] or {}
+        plate_raw = plate_info.get("text", "") or ""
+        confidence = plate_info.get("confidence")
+        latency = result.get("timing_ms", {}).get("total")
+        meta = {"dims": vehicle.get("dims"), "timing_ms": result.get("timing_ms")}
+
+        if not plate_raw:
+            _log_failure(
+                conn,
+                phase=phase,
+                reason="plate_unreadable",
+                confidence=confidence,
+                latency=latency,
+            )
+            return jsonify(
+                {
+                    "message": "Vehicle seen, but the number plate could not be read. Retake the photo.",
+                    "category": category,
+                    "dims": vehicle["dims"],
+                }
+            ), 422
+
+        plate = normalise_plate(plate_raw)
+
+        if phase == "entry":
+            return _scan_entry(conn, lot, zone, now, plate, plate_raw, category, confidence, latency, meta, actor)
+        return _scan_exit(conn, lot, plate, plate_raw, category, confidence, latency, meta, actor)
 
     finally:
         conn.close()
 
 
-@app.route('/api/history', methods=['GET'])
-def get_history():
+def _scan_entry(conn, lot, zone, now, plate, plate_raw, category, confidence, latency, meta, actor):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        existing = conn.execute(
+            "SELECT id FROM bookings WHERE vehicle_number = ?", (plate,)
+        ).fetchone()
+        if existing:
+            conn.rollback()
+            _log_failure(conn, phase="entry", reason="duplicate_plate", plate_raw=plate_raw, confidence=confidence, latency=latency)
+            return jsonify({"message": f"{plate} already has an active booking."}), 400
+
+        occupied = set(bookings_by_slot(conn)) | set(active_reservations(conn, zone, now))
+
+        from ml_model.slot_allocation import allocate
+
+        slot = allocate(
+            category,
+            occupied,
+            tiers=lot["tiers"],
+            total_slots=lot["total_slots"],
+        )
+        if slot is None:
+            conn.rollback()
+            _log_failure(conn, phase="entry", reason="no_fitting_bay", plate_raw=plate_raw, confidence=confidence, latency=latency)
+            return jsonify({"message": f"No bay fits a {category} right now."}), 400
+
+        conn.execute(
+            """
+            INSERT INTO bookings (vehicle_number, slot_number, vehicle_type)
+            VALUES (?, ?, ?)
+            """,
+            (plate, slot, category),
+        )
+        conn.commit()
+    except sqlite3.Error:
+        conn.rollback()
+        app.logger.exception("Scan booking failed")
+        _log_failure(conn, phase="entry", reason="booking_exception", plate_raw=plate_raw)
+        return jsonify({"message": "Could not complete the booking."}), 500
+
+    event_id = eventlog.record_scan(
+        conn,
+        phase="entry",
+        decision="Allocated",
+        plate_raw=plate_raw,
+        plate_normalized=plate,
+        confidence=confidence,
+        latency_ms=latency,
+        slot_number=slot,
+        category=category,
+        actor=actor,
+        meta=meta,
+    )
+    _publish(eventlog.event_by_id(conn, event_id), conn)
+
+    return jsonify(
+        {
+            "message": f"{plate} ({category}) allocated to slot {slot}.",
+            "phase": "entry",
+            "plate": plate,
+            "category": category,
+            "slot": slot,
+            "dims": meta.get("dims"),
+            "confidence": confidence,
+            "timing_ms": meta.get("timing_ms"),
+            "event_id": event_id,
+        }
+    )
+
+
+def _scan_exit(conn, lot, plate, plate_raw, category, confidence, latency, meta, actor):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        booking = conn.execute(
+            "SELECT * FROM bookings WHERE vehicle_number = ?", (plate,)
+        ).fetchone()
+        if booking is None:
+            conn.rollback()
+            _log_failure(conn, phase="exit", reason="no_active_booking", plate_raw=plate_raw, confidence=confidence, latency=latency)
+            return jsonify({"message": f"No active booking found for {plate}."}), 404
+
+        conn.execute(
+            """
+            INSERT INTO parking_history
+            (vehicle_number, slot_number, booking_time, status, vehicle_type)
+            VALUES (?, ?, ?, 'Completed', ?)
+            """,
+            (
+                booking["vehicle_number"],
+                booking["slot_number"],
+                booking["booking_time"],
+                booking["vehicle_type"] or category,
+            ),
+        )
+        conn.execute("DELETE FROM bookings WHERE id = ?", (booking["id"],))
+        conn.commit()
+        slot = booking["slot_number"]
+    except sqlite3.Error:
+        conn.rollback()
+        app.logger.exception("Scan exit failed")
+        _log_failure(conn, phase="exit", reason="exit_exception", plate_raw=plate_raw)
+        return jsonify({"message": "Could not complete parking out."}), 500
+
+    event_id = eventlog.record_scan(
+        conn,
+        phase="exit",
+        decision="Freed",
+        plate_raw=plate_raw,
+        plate_normalized=plate,
+        confidence=confidence,
+        latency_ms=latency,
+        slot_number=slot,
+        category=category,
+        actor=actor,
+        meta=meta,
+    )
+    _publish(eventlog.event_by_id(conn, event_id), conn)
+
+    return jsonify(
+        {
+            "message": f"{plate} parked out. Slot {slot} is free.",
+            "phase": "exit",
+            "plate": plate,
+            "category": category,
+            "slot": slot,
+            "timing_ms": meta.get("timing_ms"),
+            "event_id": event_id,
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# Gate events + audit + live stream
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/events")
+def get_events():
     conn = get_db_connection()
+    try:
+        payload = eventlog.query_events(
+            conn,
+            limit=request.args.get("limit", default=25, type=int),
+            before=request.args.get("before", type=int),
+            decision=request.args.get("decision"),
+            phase=request.args.get("phase"),
+            min_confidence=request.args.get("min_confidence", type=float),
+            max_confidence=request.args.get("max_confidence", type=float),
+            plate=request.args.get("plate"),
+            review_only=request.args.get("review") in ("1", "true", "yes"),
+            sort=(request.args.get("sort") or "").strip().lower() or None,
+            direction=(request.args.get("dir") or "desc").lower(),
+            offset=request.args.get("offset", default=0, type=int),
+        )
+        tags = eventlog.watchlist_map(conn)
+    finally:
+        conn.close()
 
-    history = conn.execute('''
-        SELECT *
-        FROM parking_history
-        ORDER BY id DESC
-    ''').fetchall()
+    for event in payload["events"]:
+        plate = event.get("plate_normalized") or event.get("plate_raw")
+        event["watchlist_tag"] = tags.get(plate) if plate else None
 
-    conn.close()
-
-    return jsonify([dict(row) for row in history])
+    return jsonify(payload)
 
 
-@app.route('/api/analytics', methods=['GET'])
-def get_analytics():
+@app.get("/api/audit")
+def get_audit():
+    limit = min(max(int(request.args.get("limit", 20)), 1), 100)
     conn = get_db_connection()
-
-    occupied = conn.execute(
-        'SELECT COUNT(*) FROM bookings'
-    ).fetchone()[0]
-
-    total_bookings = conn.execute('''
-        SELECT
-            (SELECT COUNT(*) FROM bookings) +
-            (SELECT COUNT(*) FROM parking_history)
-    ''').fetchone()[0]
-
-    cancelled_bookings = conn.execute('''
-        SELECT COUNT(*)
-        FROM parking_history
-        WHERE status = 'Cancelled'
-    ''').fetchone()[0]
-
-    hourly_data = conn.execute('''
-        SELECT
-            strftime('%H', booking_time) AS hour,
-            COUNT(*) AS total
-        FROM parking_history
-        GROUP BY hour
-        ORDER BY hour
-    ''').fetchall()
-
-    conn.close()
-
-    current_occupied = len(get_current_occupancy())
-
-    return jsonify({
-        'total_slots': TOTAL_SLOTS,
-        'occupied_slots': current_occupied,
-        'available_slots': TOTAL_SLOTS - current_occupied,
-        'total_completed_records': total_bookings,
-        'cancelled_bookings': cancelled_bookings,
-        'hourly_bookings': [dict(row) for row in hourly_data]
-    })
+    try:
+        return jsonify({"entries": eventlog.recent_audit(conn, limit=limit)})
+    finally:
+        conn.close()
 
 
-# MACHINE LEARNING PREDICTION
+@app.post("/api/events/<int:event_id>/override")
+def override_event(event_id):
+    data = request.get_json(silent=True) or {}
 
-@app.route('/api/prediction', methods=['GET'])
-def get_prediction():
-    prediction = predict_parking_demand()
+    plate = normalise_plate(data.get("plate"))
+    reason = (data.get("reason") or "").strip()[:120]
+    attendant = (data.get("attendant_id") or "").strip()[:40]
+    notes = (data.get("notes") or "").strip()[:400]
+    apply_to_booking = bool(data.get("apply_to_booking", True))
 
-    if not isinstance(prediction, dict):
-        return jsonify({
-            'success': False,
-            'message': prediction
-        }), 200
+    if not plate or not plate_is_valid(plate):
+        return jsonify({"message": "Enter the corrected registration number."}), 400
+    if not reason:
+        return jsonify({"message": "Select a reason for the override."}), 400
+    if not attendant:
+        return jsonify({"message": "Attendant ID is required for an audited override."}), 400
 
-    return jsonify({
-        'success': True,
+    conn = get_db_connection()
+    try:
+        row = eventlog.event_by_id(conn, event_id)
+        if row is None:
+            return jsonify({"message": "Event not found."}), 404
 
-        'predicted_demand': prediction['hourly_predictions'],
+        before = {
+            "plate_normalized": row["plate_normalized"],
+            "decision": row["decision"],
+            "slot_number": row["slot_number"],
+        }
 
-        'peak_hour': prediction['peak_hour'],
-        'peak_demand': prediction['peak_demand'],
-        'peak_hour_formatted': prediction['peak_hour_formatted'],
+        conn.execute(
+            """
+            UPDATE scan_events
+            SET plate_normalized = ?, decision = 'Overridden',
+                override_reason = ?, actor = ?
+            WHERE id = ?
+            """,
+            (plate, reason, attendant, event_id),
+        )
 
-        'demand_level': prediction['demand_level'],
-        'quietest_hour': prediction['quietest_hour'],
-        'quietest_hour_formatted': prediction['quietest_hour_formatted'],
-        'recommendation': prediction['recommendation']
-    })
+        booking_updated = False
+        if apply_to_booking and row["slot_number"] is not None:
+            current = conn.execute(
+                "SELECT vehicle_number FROM bookings WHERE slot_number = ?",
+                (row["slot_number"],),
+            ).fetchone()
+            if current and normalise_plate(current["vehicle_number"]) == normalise_plate(
+                row["plate_normalized"] or ""
+            ):
+                clash = conn.execute(
+                    "SELECT id FROM bookings WHERE vehicle_number = ? AND slot_number <> ?",
+                    (plate, row["slot_number"]),
+                ).fetchone()
+                if clash is None:
+                    conn.execute(
+                        "UPDATE bookings SET vehicle_number = ? WHERE slot_number = ?",
+                        (plate, row["slot_number"]),
+                    )
+                    booking_updated = True
+
+        conn.commit()
+
+        eventlog.record_audit(
+            conn,
+            actor=attendant,
+            action="override_plate",
+            entity="scan_event",
+            entity_id=event_id,
+            before=before,
+            after={
+                "plate_normalized": plate,
+                "decision": "Overridden",
+                "booking_updated": booking_updated,
+            },
+            reason=reason,
+            notes=notes,
+        )
+
+        updated = eventlog.event_by_id(conn, event_id)
+        _publish(updated, conn)
+
+        return jsonify(
+            {
+                "message": f"Event #{event_id} corrected to {plate}.",
+                "booking_updated": booking_updated,
+                "event": eventlog.serialize_event(updated),
+            }
+        )
+    except sqlite3.Error:
+        conn.rollback()
+        app.logger.exception("Event override failed")
+        return jsonify({"message": "Could not record the override."}), 500
+    finally:
+        conn.close()
+
+
+@app.post("/api/bays/<int:slot_id>/override")
+def override_bay(slot_id):
+    data = request.get_json(silent=True) or {}
+
+    action = (data.get("action") or "").strip().lower()
+    plate = normalise_plate(data.get("plate"))
+    reason = (data.get("reason") or "").strip()[:120] or "Manual Entry"
+    attendant = (data.get("attendant_id") or "").strip()[:40]
+    notes = (data.get("notes") or "").strip()[:400]
+
+    if action not in ("assign", "release", "reassign"):
+        return jsonify({"message": "action must be assign, release or reassign."}), 400
+    if not attendant:
+        return jsonify({"message": "Attendant ID is required for an audited override."}), 400
+    if action in ("assign", "reassign") and not plate_is_valid(plate):
+        return jsonify({"message": "Enter a valid registration number."}), 400
+
+    lot = current_lot()
+    if not 1 <= slot_id <= lot["total_slots"]:
+        return jsonify({"message": "Bay does not exist in this lot."}), 404
+
+    zone = site_zone(lot["timezone"])
+    now = utc_now()
+
+    conn = get_db_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        bookings = bookings_by_slot(conn)
+        active = active_reservations(conn, zone, now)
+
+        current_booking = bookings.get(slot_id)
+        current_reservation = active.get(slot_id)
+
+        if action == "assign" and (current_booking or current_reservation):
+            conn.rollback()
+            return jsonify(
+                {"message": f"Bay P{slot_id:02d} is not empty. Release it or use reassign."}
+            ), 409
+
+        if action == "release" and not (current_booking or current_reservation):
+            conn.rollback()
+            return jsonify({"message": f"Bay P{slot_id:02d} is already empty."}), 409
+
+        before = {
+            "booking": dict(current_booking) if current_booking else None,
+            "reservation_id": current_reservation["id"] if current_reservation else None,
+        }
+
+        if action == "release" and current_reservation is not None:
+            conn.execute(
+                "UPDATE reservations SET status = 'Cancelled' WHERE id = ?",
+                (current_reservation["id"],),
+            )
+
+        if current_booking is not None and action in ("release", "reassign"):
+            conn.execute(
+                """
+                INSERT INTO parking_history
+                (vehicle_number, slot_number, booking_time, status, vehicle_type)
+                VALUES (?, ?, ?, 'Cancelled', ?)
+                """,
+                (
+                    current_booking["vehicle_number"],
+                    current_booking["slot_number"],
+                    current_booking["booking_time"],
+                    current_booking["vehicle_type"],
+                ),
+            )
+            conn.execute(
+                "DELETE FROM bookings WHERE slot_number = ?", (slot_id,)
+            )
+
+        if action in ("assign", "reassign"):
+            clash = conn.execute(
+                "SELECT slot_number FROM bookings WHERE vehicle_number = ?", (plate,)
+            ).fetchone()
+            if clash:
+                conn.rollback()
+                return jsonify(
+                    {
+                        "message": f"{plate} is already parked in P{clash['slot_number']:02d}."
+                    }
+                ), 409
+
+            conn.execute(
+                "INSERT INTO bookings (vehicle_number, slot_number) VALUES (?, ?)",
+                (plate, slot_id),
+            )
+
+        conn.commit()
+
+        audit_id = eventlog.record_audit(
+            conn,
+            actor=attendant,
+            action=f"bay_{action}",
+            entity="bay",
+            entity_id=slot_id,
+            before=before,
+            after={"action": action, "plate": plate or None, "slot_number": slot_id},
+            reason=reason,
+            notes=notes,
+        )
+
+        event_id = eventlog.record_scan(
+            conn,
+            phase="exit" if action == "release" else "entry",
+            decision="Overridden",
+            plate_raw=plate or (current_booking["vehicle_number"] if current_booking else None),
+            plate_normalized=plate or (current_booking["vehicle_number"] if current_booking else None),
+            slot_number=slot_id,
+            actor=attendant,
+            reason=None,
+            meta={"override": action, "audit_id": audit_id},
+        )
+        event_row = eventlog.event_by_id(conn, event_id)
+        if event_row:
+            conn.execute(
+                "UPDATE scan_events SET override_reason = ? WHERE id = ?",
+                (reason, event_id),
+            )
+            conn.commit()
+            event_row = eventlog.event_by_id(conn, event_id)
+            _publish(event_row, conn)
+
+        label = plate or (current_booking["vehicle_number"] if current_booking else "vehicle")
+        return jsonify(
+            {
+                "message": f"Bay P{slot_id:02d} updated ({action}) for {label}.",
+                "bay": slot_id,
+                "action": action,
+                "audit_id": audit_id,
+                "event_id": event_id,
+            }
+        )
+
+    except sqlite3.Error:
+        conn.rollback()
+        app.logger.exception("Bay override failed")
+        return jsonify({"message": "Could not apply the override."}), 500
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Watchlist — tags that change how a plate is handled
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/watchlist")
+def get_watchlist():
+    conn = get_db_connection()
+    try:
+        return jsonify({"tags": list(eventlog.WATCHLIST_TAGS),
+                        "entries": eventlog.list_watchlist(conn)})
+    finally:
+        conn.close()
+
+
+@app.post("/api/watchlist")
+def post_watchlist():
+    data = request.get_json(silent=True) or {}
+    plate = normalise_plate(data.get("plate"))
+    tag = (data.get("tag") or "").strip()
+    note = (data.get("note") or "").strip()[:200] or None
+    attendant = (data.get("attendant_id") or "").strip()[:40]
+
+    if not plate or not plate_is_valid(plate):
+        return jsonify({"message": "Enter a valid registration number."}), 400
+    if tag not in eventlog.WATCHLIST_TAGS:
+        return jsonify({"message": "Choose one of: " + ", ".join(eventlog.WATCHLIST_TAGS)}), 400
+    if not attendant:
+        return jsonify({"message": "Attendant ID is required."}), 400
+
+    conn = get_db_connection()
+    try:
+        previous = eventlog.tag_for(conn, plate)
+        entry = eventlog.set_watch(conn, plate, tag, note)
+        conn.commit()
+        eventlog.record_audit(
+            conn,
+            actor=attendant,
+            action="watchlist_set",
+            entity="plate",
+            entity_id=plate,
+            before={"tag": previous},
+            after={"tag": tag, "note": note},
+        )
+    finally:
+        conn.close()
+
+    return jsonify({"message": f"{plate} tagged {tag}.", "entry": entry})
+
+
+@app.delete("/api/watchlist/<plate>")
+def delete_watchlist(plate):
+    cleaned = normalise_plate(plate)
+    attendant = (request.args.get("attendant_id") or "").strip()[:40]
+
+    conn = get_db_connection()
+    try:
+        removed = eventlog.clear_watch(conn, cleaned)
+        if not removed:
+            return jsonify({"message": "That plate is not on the watchlist."}), 404
+        conn.commit()
+        eventlog.record_audit(
+            conn,
+            actor=attendant or "console",
+            action="watchlist_clear",
+            entity="plate",
+            entity_id=cleaned,
+        )
+    finally:
+        conn.close()
+
+    return jsonify({"message": f"{cleaned} removed from the watchlist."})
+
+
+# ---------------------------------------------------------------------------
+# Approve a low-confidence read without retyping the plate
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/events/<int:event_id>/approve")
+def approve_event(event_id):
+    data = request.get_json(silent=True) or {}
+    attendant = (data.get("attendant_id") or "").strip()[:40]
+
+    if not attendant:
+        return jsonify({"message": "Attendant ID is required to approve a read."}), 400
+
+    lot = current_lot()
+    zone = site_zone(lot["timezone"])
+    now = utc_now()
+
+    conn = get_db_connection()
+    try:
+        row = eventlog.event_by_id(conn, event_id)
+        if row is None:
+            return jsonify({"message": "Event not found."}), 404
+        if row["decision"] == "Overridden":
+            return jsonify({"message": "This read was already corrected by hand."}), 409
+
+        plate = row["plate_normalized"] or row["plate_raw"]
+        if not plate or not plate_is_valid(plate):
+            return (
+                jsonify({"message": "No usable plate on this event. Override it instead."}),
+                400,
+            )
+
+        phase = row["phase"]
+        category = row["category"] or "unknown"
+        slot_number = row["slot_number"]
+        allocated = False
+        before = {"decision": row["decision"], "slot_number": slot_number}
+
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if phase == "entry":
+                existing = conn.execute(
+                    "SELECT slot_number FROM bookings WHERE vehicle_number = ?", (plate,)
+                ).fetchone()
+                if existing is not None:
+                    slot_number = existing["slot_number"]
+                else:
+                    occupied = set(bookings_by_slot(conn)) | set(
+                        active_reservations(conn, zone, now)
+                    )
+                    from ml_model.slot_allocation import allocate
+
+                    slot = allocate(
+                        category,
+                        occupied,
+                        tiers=lot["tiers"],
+                        total_slots=lot["total_slots"],
+                    )
+                    if slot is None:
+                        conn.rollback()
+                        return jsonify({"message": f"No bay fits a {category} right now."}), 409
+                    conn.execute(
+                        "INSERT INTO bookings (vehicle_number, slot_number, vehicle_type)"
+                        " VALUES (?, ?, ?)",
+                        (plate, slot, category),
+                    )
+                    slot_number = slot
+                    allocated = True
+                decision = "Allocated"
+            else:
+                booking = conn.execute(
+                    "SELECT * FROM bookings WHERE vehicle_number = ?", (plate,)
+                ).fetchone()
+                if booking is not None:
+                    conn.execute(
+                        """
+                        INSERT INTO parking_history
+                        (vehicle_number, slot_number, booking_time, status, vehicle_type)
+                        VALUES (?, ?, ?, 'Completed', ?)
+                        """,
+                        (
+                            booking["vehicle_number"],
+                            booking["slot_number"],
+                            booking["booking_time"],
+                            booking["vehicle_type"] or category,
+                        ),
+                    )
+                    conn.execute("DELETE FROM bookings WHERE id = ?", (booking["id"],))
+                    slot_number = booking["slot_number"]
+                decision = "Freed"
+
+            conn.execute(
+                """
+                UPDATE scan_events
+                SET decision = ?, slot_number = ?, actor = ?, override_reason = 'Approved'
+                WHERE id = ?
+                """,
+                (decision, slot_number, attendant, event_id),
+            )
+            conn.commit()
+        except sqlite3.Error:
+            conn.rollback()
+            app.logger.exception("Approve failed")
+            return jsonify({"message": "Could not approve this read."}), 500
+
+        eventlog.record_audit(
+            conn,
+            actor=attendant,
+            action="approve_event",
+            entity="scan_event",
+            entity_id=event_id,
+            before=before,
+            after={"decision": decision, "slot_number": slot_number},
+            reason="Confidence approved",
+        )
+
+        updated = eventlog.event_by_id(conn, event_id)
+        _publish(updated, conn)
+        payload = eventlog.serialize_event(updated)
+        payload["watchlist_tag"] = eventlog.tag_for(conn, plate)
+
+        return jsonify(
+            {
+                "message": f"Event #{event_id} approved as {decision}.",
+                "allocated": allocated,
+                "event": payload,
+            }
+        )
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Move a parked vehicle between bays (no cancel / re-book dance)
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/bays/<int:slot_id>/move")
+def move_bay(slot_id):
+    data = request.get_json(silent=True) or {}
+    attendant = (data.get("attendant_id") or "").strip()[:40]
+    target = data.get("target_slot")
+
+    if not attendant:
+        return jsonify({"message": "Attendant ID is required to move a vehicle."}), 400
+    try:
+        target = int(target)
+    except (TypeError, ValueError):
+        return jsonify({"message": "Choose a destination bay."}), 400
+    if target == slot_id:
+        return jsonify({"message": "Pick a different destination bay."}), 400
+
+    lot = current_lot()
+    if not (1 <= slot_id <= lot["total_slots"]) or not (
+        1 <= target <= lot["total_slots"]
+    ):
+        return jsonify({"message": "That bay does not exist in this lot."}), 404
+
+    zone = site_zone(lot["timezone"])
+    now = utc_now()
+
+    conn = get_db_connection()
+    booking = None
+    audit_id = None
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        booking = conn.execute(
+            "SELECT * FROM bookings WHERE slot_number = ?", (slot_id,)
+        ).fetchone()
+        if booking is None:
+            conn.rollback()
+            return jsonify({"message": f"Bay P{slot_id:02d} holds no vehicle to move."}), 409
+
+        taken = conn.execute(
+            "SELECT 1 FROM bookings WHERE slot_number = ?", (target,)
+        ).fetchone()
+        held = active_reservations(conn, zone, now)
+        if taken is not None or target in held:
+            conn.rollback()
+            return jsonify({"message": f"Bay P{target:02d} is not free."}), 409
+
+        category = booking["vehicle_type"] or "unknown"
+        required = CATEGORY_TIER.get(category, "medium")
+        describe = "an unidentified vehicle" if category == "unknown" else f"a {category}"
+        destination_tier = lot["tiers"].get(target, "small")
+
+        if TIER_RANK.get(destination_tier, 0) < TIER_RANK.get(required, 0):
+            conn.rollback()
+            return (
+                jsonify(
+                    {
+                        "message": (
+                            f"P{target:02d} is a {destination_tier} bay; {describe} "
+                            f"needs {required} or larger."
+                        )
+                    }
+                ),
+                409,
+            )
+
+        conn.execute(
+            "UPDATE bookings SET slot_number = ? WHERE id = ?", (target, booking["id"])
+        )
+        conn.commit()
+
+        audit_id = eventlog.record_audit(
+            conn,
+            actor=attendant,
+            action="bay_move",
+            entity="booking",
+            entity_id=booking["id"],
+            before={"slot_number": slot_id},
+            after={"slot_number": target},
+            reason="Operator move",
+        )
+    except sqlite3.Error:
+        conn.rollback()
+        app.logger.exception("Bay move failed")
+        return jsonify({"message": "Could not move that vehicle."}), 500
+    except Exception:
+        # Any other error must still release the write lock, or every
+        # subsequent request blocks on this transaction.
+        conn.rollback()
+        app.logger.exception("Bay move failed")
+        return jsonify({"message": "Could not move that vehicle."}), 500
+    finally:
+        conn.close()
+
+    eventlog.BROKER.publish(
+        {"type": "bay_update", "from": slot_id, "to": target, "plate": booking["vehicle_number"]}
+    )
+
+    return jsonify(
+        {
+            "message": f"{booking['vehicle_number']} moved to P{target:02d}.",
+            "from": slot_id,
+            "to": target,
+            "audit_id": audit_id,
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# Shift handover + maintenance
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/shift/handover")
+def shift_handover():
+    hours = min(max(int(request.args.get("hours", 8)), 1), 24)
+    lot = current_lot()
+    zone = site_zone(lot["timezone"])
+    now = utc_now()
+    since = (now - timedelta(hours=hours)).strftime(DB_FORMAT)
+
+    conn = get_db_connection()
+    try:
+        counts = {
+            row["decision"]: row["n"]
+            for row in conn.execute(
+                "SELECT decision, COUNT(*) AS n FROM scan_events WHERE created_at >= ?"
+                " GROUP BY decision",
+                (since,),
+            ).fetchall()
+        }
+        total_scans = conn.execute(
+            "SELECT COUNT(*) AS n FROM scan_events WHERE created_at >= ?", (since,)
+        ).fetchone()["n"]
+        overrides = conn.execute(
+            "SELECT COUNT(*) AS n FROM audit_log WHERE created_at >= ?"
+            " AND action IN ('override_plate', 'bay_assign', 'bay_release', 'bay_move')",
+            (since,),
+        ).fetchone()["n"]
+        low_confidence = conn.execute(
+            "SELECT COUNT(*) AS n FROM scan_events WHERE created_at >= ?"
+            " AND confidence IS NOT NULL AND confidence < ?",
+            (since, eventlog.REVIEW_CONFIDENCE),
+        ).fetchone()["n"]
+        median_dwell = analytics_engine.build_analytics(conn, lot, days=1)["dwell"][
+            "median_minutes"
+        ]
+        active_now = active_reservations(conn, zone, now)
+        booked_slots = {row["slot_number"] for row in bookings_by_slot(conn).values()}
+        # Union, not sum: a reservation on an occupied bay is still one bay.
+        occupied_now = len(booked_slots | set(active_now))
+        alerts = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT plate, tag FROM plate_watchlist WHERE tag = 'Alert'"
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+    return jsonify(
+        {
+            "generated_at": iso_utc(now),
+            "generated_at_local": local_iso(now),
+            "window_hours": hours,
+            "lot": {"name": lot["name"], "total_slots": lot["total_slots"]},
+            "scans": total_scans,
+            "allocated": counts.get("Allocated", 0),
+            "freed": counts.get("Freed", 0),
+            "failed": counts.get("Failed", 0),
+            "overridden": counts.get("Overridden", 0),
+            "overrides": overrides,
+            "low_confidence": low_confidence,
+            "median_dwell_minutes": median_dwell,
+            "occupied_now": occupied_now,
+            "available_now": max(0, lot["total_slots"] - occupied_now),
+            "alerts_on_watchlist": len(alerts),
+        }
+    )
+
+
+@app.post("/api/admin/maintenance")
+def run_maintenance():
+    days = request.args.get("days", type=int) or RETENTION_DAYS
+    days = min(max(days, 1), 3650)
+    cutoff = (utc_now() - timedelta(days=days)).strftime(DB_FORMAT)
+
+    conn = get_db_connection()
+    try:
+        removed_events = conn.execute(
+            "DELETE FROM scan_events WHERE created_at < ?", (cutoff,)
+        ).rowcount
+        # Only rows outside the window are pruned: a stay that ended
+        # yesterday stays, even if it was cancelled.
+        removed_history = conn.execute(
+            "DELETE FROM parking_history"
+            " WHERE (status = 'Cancelled' AND COALESCE(exit_time, booking_time) < ?)"
+            "    OR (exit_time IS NOT NULL AND exit_time < ?)",
+            (cutoff, cutoff),
+        ).rowcount
+        conn.commit()
+        conn.execute("PRAGMA optimize")
+        conn.execute("VACUUM")
+    except sqlite3.Error:
+        app.logger.exception("Maintenance failed")
+        return jsonify({"message": "Maintenance failed."}), 500
+    finally:
+        conn.close()
+
+    return jsonify(
+        {
+            "message": f"Pruned data older than {days} days.",
+            "retention_days": days,
+            "cutoff_utc": cutoff,
+            "removed_scan_events": removed_events,
+            "removed_history": removed_history,
+            "vacuumed": True,
+        }
+    )
+
+
+@app.get("/api/events/stream")
+def stream_events():
+    """SSE fan-out. Short-lived by design so sync workers can serve it too."""
+    max_seconds = min(
+        max(request.args.get("max_seconds", default=STREAM_MAX_SECONDS, type=int), 1),
+        120,
+    )
+
+    def generate():
+        inbox = eventlog.BROKER.subscribe()
+        try:
+            yield "retry: 3000\n\n"
+            yield "event: hello\n"
+            yield "data: " + json.dumps(
+                {
+                    "type": "hello",
+                    "server_time": iso_utc(utc_now()),
+                    "subscribers": eventlog.BROKER.subscriber_count,
+                }
+            ) + "\n\n"
+
+            deadline = time.monotonic() + max_seconds
+            last_beat = time.monotonic()
+
+            while time.monotonic() < deadline:
+                try:
+                    payload = inbox.get(timeout=1.0)
+                except queue.Empty:
+                    if time.monotonic() - last_beat >= STREAM_HEARTBEAT_SECONDS:
+                        last_beat = time.monotonic()
+                        yield ": keep-alive\n\n"
+                    continue
+
+                yield "event: scan\ndata: " + json.dumps(payload) + "\n\n"
+                last_beat = time.monotonic()
+        except GeneratorExit:
+            return
+        finally:
+            eventlog.BROKER.unsubscribe(inbox)
+
+    return Response(
+        stream_with_context(generate()),
+        headers={
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Gate simulator — exercises the console with no camera and no weights
+# ---------------------------------------------------------------------------
+
+SIMULATED_SCANS = {
+    "clean": {
+        "phase": "entry",
+        "decision": "Allocated",
+        "plate_normalized": "KA01AB1234",
+        "confidence": 0.98,
+        "category": "sedan",
+        "latency_ms": 190.0,
+    },
+    "borderline": {
+        "phase": "entry",
+        "decision": "Allocated",
+        "plate_normalized": "MH12DE4432",
+        "confidence": 0.58,
+        "category": "suv",
+        "latency_ms": 245.0,
+    },
+    "failed": {
+        "phase": "entry",
+        "decision": "Failed",
+        "plate_raw": "TN09BQ",
+        "confidence": 0.31,
+        "reason": "plate_unreadable",
+        "category": "hatchback",
+        "latency_ms": 320.0,
+    },
+    "multi": {
+        "phase": "entry",
+        "decision": "Allocated",
+        "plate_normalized": "KA05HJ8821",
+        "confidence": 0.83,
+        "category": "sedan",
+        "latency_ms": 410.0,
+        "meta": {"candidates": 3, "chosen": 1, "simulated": True},
+    },
+}
+
+
+@app.post("/api/dev/simulate")
+def simulate_scan():
+    """Record a synthetic gate event so the console can be exercised headless.
+
+    Deliberately event-only: a debug endpoint must never mutate bay inventory.
+    """
+    data = request.get_json(silent=True) or {}
+    scenario = (data.get("scenario") or "clean").strip().lower()
+    preset = SIMULATED_SCANS.get(scenario)
+
+    if preset is None:
+        return (
+            jsonify({"message": "Unknown scenario. Use: " + ", ".join(SIMULATED_SCANS)}),
+            400,
+        )
+
+    conn = get_db_connection()
+    try:
+        meta = dict(preset.get("meta") or {})
+        meta["simulated"] = True
+        meta["scenario"] = scenario
+
+        event_id = eventlog.record_scan(
+            conn,
+            phase=preset["phase"],
+            decision=preset["decision"],
+            plate_raw=preset.get("plate_raw"),
+            plate_normalized=preset.get("plate_normalized"),
+            confidence=preset.get("confidence"),
+            latency_ms=preset.get("latency_ms"),
+            reason=preset.get("reason"),
+            category=preset.get("category"),
+            actor="SIMULATOR",
+            meta=meta,
+        )
+        conn.commit()
+        row = eventlog.event_by_id(conn, event_id)
+        _publish(row, conn)
+        payload = eventlog.serialize_event(row)
+    finally:
+        conn.close()
+
+    return jsonify({"message": f"Simulated {scenario} scan.", "event": payload})
+
+
+# ---------------------------------------------------------------------------
+# Health
+# ---------------------------------------------------------------------------
+
+
+@app.get("/healthz")
+def healthz():
+    checks: dict[str, str] = {}
+    payload_lot = None
+    status_code = 200
+
+    try:
+        conn = get_db_connection()
+        conn.execute("SELECT 1").fetchone()
+        lot = lot_config.read_lot(conn)
+        counts = {
+            "bookings": conn.execute("SELECT COUNT(*) AS n FROM bookings").fetchone()["n"],
+            "reservations": conn.execute(
+                "SELECT COUNT(*) AS n FROM reservations"
+            ).fetchone()["n"],
+            "history": conn.execute(
+                "SELECT COUNT(*) AS n FROM parking_history"
+            ).fetchone()["n"],
+            "scan_events": conn.execute(
+                "SELECT COUNT(*) AS n FROM scan_events"
+            ).fetchone()["n"],
+        }
+        conn.close()
+        checks["database"] = "ok"
+        payload_lot = {"name": lot["name"], "total_slots": lot["total_slots"]}
+    except (sqlite3.Error, OSError) as exc:
+        checks["database"] = f"error: {exc}"
+        status_code = 503
+        counts = {}
+
+    try:
+        from ml_model.vision.config import DETECTOR_PATH, PLATE_OCR_PATH
+
+        weights = os.path.exists(DETECTOR_PATH) and os.path.exists(PLATE_OCR_PATH)
+    except Exception:
+        weights = False
+
+    return (
+        jsonify(
+            {
+                "status": "ok" if status_code == 200 else "degraded",
+                "version": API_VERSION,
+                "time_utc": iso_utc(utc_now()),
+                "checks": checks,
+                "lot": payload_lot,
+                "counts": counts,
+                "vision": {"weights_present": weights},
+                "live": {"sse_subscribers": eventlog.BROKER.subscriber_count},
+            }
+        ),
+        status_code,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Error handling
+# ---------------------------------------------------------------------------
+
+
+@app.errorhandler(413)
+def payload_too_large(_error):
+    return (
+        jsonify({"message": "Upload too large. The limit is 16 MB."}),
+        413,
+    )
+
+
+@app.errorhandler(404)
+def not_found(error):
+    if request.path.startswith("/api/"):
+        return jsonify({"message": "Not found."}), 404
+    return error, 404
+
+
+@app.errorhandler(500)
+def server_error(error):
+    return jsonify({"message": "Internal error."}), 500
 
 
 create_tables()
 
 
-if __name__ == '__main__':
-    app.run(debug=True)
+if __name__ == "__main__":
+    app.run(debug=True, threaded=True)

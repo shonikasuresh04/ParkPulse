@@ -5,3 +5,9 @@ venv/
 .venv/
 .env
 database/parking.db
+ml_model/vision/weights/*.onnx
+ml_model/vision/weights/*.yaml
+ml_model/vision/weights/*.part
+
+# local DOM test harness dependency
+node_modules/
