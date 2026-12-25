@@ -1,0 +1,422 @@
+"""Contract tests for the operational-console backend.
+
+Run from the repo root:  python -m pytest tests/ -q
+
+Every test gets its own throwaway SQLite file via PARKPULSE_DB, so the
+developer's working database is never touched.
+"""
+
+import importlib
+import os
+import sqlite3
+import sys
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from timeutil import db_now  # noqa: E402
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+@pytest.fixture()
+def appmod(tmp_path, monkeypatch):
+    """Fresh app module + empty schema backed by a temp database."""
+    monkeypatch.setenv("PARKPULSE_DB", str(tmp_path / "test.db"))
+    for name in ("app", "events", "analytics", "lot_config", "timeutil"):
+        sys.modules.pop(name, None)
+    module = importlib.import_module("app")
+    module.create_tables()
+    return module
+
+
+@pytest.fixture()
+def client(appmod):
+    return appmod.app.test_client()
+
+
+@pytest.fixture()
+def conn(appmod):
+    connection = appmod.get_db_connection()
+    yield connection
+    connection.close()
+
+
+def _utc(local_dt: datetime) -> str:
+    return local_dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+# --------------------------------------------------------------------------- #
+# lot configuration: no hardcoded bay count
+# --------------------------------------------------------------------------- #
+
+def test_default_lot_is_seeded_from_config(client):
+    lot = client.get("/api/lot").get_json()
+    assert lot["name"] == "Lot A"
+    assert lot["total_slots"] == 12
+    assert len(lot["bays"]) == 12
+    assert sum(lot["tier_counts"].values()) == lot["total_slots"]
+
+
+def test_slot_count_follows_database_not_a_constant(appmod, client):
+    import lot_config
+
+    conn = appmod.get_db_connection()
+    try:
+        lot_config.write_lot(conn, name="Lot B", total_slots=6,
+                             timezone_name="Asia/Kolkata")
+        conn.commit()
+        lot = lot_config.read_lot(conn)
+        assert lot["total_slots"] == 6
+        assert [b["id"] for b in lot["bays"]] == list(range(1, 7))
+        assert "/api/lot" and client.get("/api/lot").get_json()["total_slots"] == 6
+    finally:
+        conn.close()
+
+
+def test_allocation_accepts_supplied_tiers():
+    from ml_model import slot_allocation
+
+    tiers = {1: "small", 2: "medium", 3: "large", 4: "large"}
+    assert slot_allocation.allocate("suv", set(), tiers=tiers, total_slots=4) == 3
+    assert slot_allocation.allocate("suv", {3, 4}, tiers=tiers, total_slots=4) is None
+    # a small car may escalate to a bigger tier, never the reverse
+    assert slot_allocation.allocate("hatchback", {1}, tiers=tiers, total_slots=4) == 2
+    assert slot_allocation.allocate("sedan", set(), tiers=tiers, total_slots=4) == 2
+
+
+# --------------------------------------------------------------------------- #
+# scan events: UTC storage, local rendering, cursor pagination, filters
+# --------------------------------------------------------------------------- #
+
+def test_scan_events_store_utc_and_render_local(appmod, conn):
+    import events
+
+    event_id = events.record_scan(
+        conn, phase="entry", decision="Allocated", plate_normalized="KA02MN1234",
+        confidence=0.93, latency_ms=180.0, slot_number=3, category="sedan",
+    )
+    conn.commit()
+
+    row = events.event_by_id(conn, event_id)
+    payload = events.serialize_event(row)
+
+    assert payload["created_at"].endswith("Z")
+    assert payload["created_at_local"].endswith("+05:30")
+    stored = conn.execute(
+        "SELECT created_at FROM scan_events WHERE id = ?", (event_id,)
+    ).fetchone()[0]
+    assert stored.endswith("Z") is False  # sqlite keeps the canonical UTC form
+
+
+def test_events_pagination_walks_without_duplicates(appmod, conn):
+    import events
+
+    ids = [
+        events.record_scan(
+            conn, phase="entry", decision="Allocated", plate_normalized=f"KA02MN{i:04d}",
+            confidence=0.9,
+        )
+        for i in range(5)
+    ]
+    conn.commit()
+
+    first = events.query_events(conn, limit=2)
+    assert [e["id"] for e in first["events"]] == [ids[4], ids[3]]
+    assert first["has_more"] is True
+
+    second = events.query_events(conn, limit=2, before=first["next_cursor"])
+    assert [e["id"] for e in second["events"]] == [ids[2], ids[1]]
+    assert second["has_more"] is True
+
+    third = events.query_events(conn, limit=2, before=second["next_cursor"])
+    assert [e["id"] for e in third["events"]] == [ids[0]]
+    assert third["has_more"] is False
+    assert third["next_cursor"] is None
+
+
+def test_events_confidence_and_decision_filters(appmod, conn):
+    import events
+
+    events.record_scan(conn, phase="entry", decision="Allocated",
+                       plate_normalized="KA02MN1111", confidence=0.95)
+    events.record_scan(conn, phase="entry", decision="Failed",
+                       plate_raw="TN09BQ", confidence=0.42, reason="plate_unreadable")
+    events.record_scan(conn, phase="entry", decision="Overridden",
+                       plate_normalized="MH12DE4432", confidence=0.61)
+    conn.commit()
+
+    low = events.query_events(conn, max_confidence=0.70)
+    assert [e["confidence"] for e in low["events"]] == [0.61, 0.42]
+    assert all(e["needs_review"] for e in low["events"])
+
+    failed = events.query_events(conn, decision="Failed")
+    assert len(failed["events"]) == 1
+    assert failed["events"][0]["reason"] == "plate_unreadable"
+
+    review = events.query_events(conn, review_only=True)
+    assert len(review["events"]) == 2
+
+
+def test_events_endpoint_is_paginated(client):
+    body = client.get("/api/events?limit=2").get_json()
+    assert set(body) >= {"events", "next_cursor", "has_more", "page_size"}
+    assert body["page_size"] == 2
+
+
+# --------------------------------------------------------------------------- #
+# audited overrides
+# --------------------------------------------------------------------------- #
+
+def test_event_override_requires_attendant_and_reason(client, conn, appmod):
+    import events
+
+    event_id = events.record_scan(
+        conn, phase="entry", decision="Allocated",
+        plate_raw="MH12DE443", plate_normalized="MH12DE443", confidence=0.58,
+    )
+    conn.commit()
+
+    missing = client.post(f"/api/events/{event_id}/override",
+                          json={"plate": "MH12DE4432", "reason": "Misread"})
+    assert missing.status_code == 400
+
+    bad_plate = client.post(
+        f"/api/events/{event_id}/override",
+        json={"plate": "!!", "reason": "Misread", "attendant_id": "ATT-07"},
+    )
+    assert bad_plate.status_code == 400
+
+    ok = client.post(
+        f"/api/events/{event_id}/override",
+        json={"plate": "MH12DE4432", "reason": "Misread",
+              "attendant_id": "ATT-07", "notes": "Boot obscured digit"},
+    )
+    assert ok.status_code == 200
+    body = ok.get_json()
+    assert body["event"]["plate_normalized"] == "MH12DE4432"
+    assert body["event"]["decision"] == "Overridden"
+
+    audit = client.get("/api/audit?limit=5").get_json()["entries"]
+    assert audit[0]["action"] == "override_plate"
+    assert audit[0]["actor"] == "ATT-07"
+    assert audit[0]["reason"] == "Misread"
+
+
+def test_bay_override_assign_release_and_validation(client):
+    too_high = client.post("/api/bays/999/override",
+                           json={"action": "assign", "plate": "KA02MN1234",
+                                 "attendant_id": "ATT-07"})
+    assert too_high.status_code == 404
+
+    no_attendant = client.post("/api/bays/2/override",
+                               json={"action": "assign", "plate": "KA02MN1234"})
+    assert no_attendant.status_code == 400
+
+    assigned = client.post("/api/bays/2/override",
+                           json={"action": "assign", "plate": "ka 02 mn 1234",
+                                 "attendant_id": "ATT-07"})
+    assert assigned.status_code == 200
+    slots = {s["id"]: s for s in client.get("/api/slots").get_json()}
+    assert slots[2]["occupied"] is True
+    assert slots[2]["vehicle"] == "KA02MN1234"
+
+    again = client.post("/api/bays/2/override",
+                        json={"action": "assign", "plate": "KA02MN9999",
+                              "attendant_id": "ATT-07"})
+    assert again.status_code == 409
+
+    released = client.post("/api/bays/2/override",
+                           json={"action": "release", "attendant_id": "ATT-07",
+                                 "notes": "Barrier stuck"})
+    assert released.status_code == 200
+    slots = {s["id"]: s for s in client.get("/api/slots").get_json()}
+    assert slots[2]["occupied"] is False
+
+
+# --------------------------------------------------------------------------- #
+# history pagination contract
+# --------------------------------------------------------------------------- #
+
+def test_history_returns_paged_object(client, conn):
+    for i in range(5):
+        conn.execute(
+            "INSERT INTO parking_history (vehicle_number, slot_number, booking_time,"
+            " exit_time, status) VALUES (?,?,?,?,?)",
+            (f"KA02MN{i:04d}", (i % 12) + 1,
+             db_now().replace("Z", ""), db_now().replace("Z", ""), "Completed"),
+        )
+    conn.commit()
+
+    body = client.get("/api/history?limit=2").get_json()
+    assert set(body) == {"records", "next_cursor", "has_more", "total", "page_size"}
+    assert body["total"] == 5
+    assert len(body["records"]) == 2
+    assert body["has_more"] is True
+
+    page2 = client.get(f"/api/history?limit=2&before={body['next_cursor']}").get_json()
+    assert len(page2["records"]) == 2
+    ids = {r["id"] for r in body["records"]} & {r["id"] for r in page2["records"]}
+    assert ids == set()
+
+
+def test_history_plate_search_is_substring(client, conn):
+    for plate in ("KA02MN1234", "MH12DE4432"):
+        conn.execute(
+            "INSERT INTO parking_history (vehicle_number, slot_number, booking_time,"
+            " exit_time, status) VALUES (?,?,?,?,?)",
+            (plate, 1, db_now().replace("Z", ""), db_now().replace("Z", ""), "Completed"),
+        )
+    conn.commit()
+
+    body = client.get("/api/history?q=DE44").get_json()
+    assert body["total"] == 1
+    assert body["records"][0]["vehicle_number"] == "MH12DE4432"
+
+
+# --------------------------------------------------------------------------- #
+# analytics: entries and exits are separate, in site-local hours
+# --------------------------------------------------------------------------- #
+
+def test_analytics_separates_entry_and_exit_hours(appmod, conn):
+    import analytics
+    import lot_config
+    from timeutil import utc_now
+
+    # The hourly curve is the trailing 24 hours, so build times relative to now.
+    now_local = utc_now().astimezone(IST).replace(minute=0, second=0, microsecond=0)
+    entry_local = now_local - timedelta(hours=3)
+    exit_local = now_local - timedelta(hours=1)
+
+    conn.execute(
+        "INSERT INTO parking_history (vehicle_number, slot_number, booking_time,"
+        " exit_time, status) VALUES (?,?,?,?,?)",
+        ("KA02MN1234", 1, _utc(entry_local), _utc(exit_local), "Completed"),
+    )
+    conn.commit()
+
+    lot = lot_config.read_lot(conn)
+    payload = analytics.build_analytics(conn, lot, days=7)
+
+    hourly = payload["hourly"]
+    assert hourly["window_hours"] == 24
+    assert hourly["labels"][-1] == f"{now_local.hour:02d}:00"
+    entry_index = hourly["labels"].index(f"{entry_local.hour:02d}:00")
+    exit_index = hourly["labels"].index(f"{exit_local.hour:02d}:00")
+
+    assert hourly["entries"][entry_index] == 1
+    assert hourly["entries"][exit_index] == 0
+    assert hourly["exits"][exit_index] == 1
+    assert hourly["exits"][entry_index] == 0
+    assert len(hourly["labels"]) == 24
+
+
+def test_dwell_buckets_and_turnover(appmod, conn):
+    import analytics
+    import lot_config
+
+    start = datetime(2026, 12, 20, 9, 0, tzinfo=IST)
+    for minutes, plate in ((20, "KA02MN1001"), (75, "KA02MN1002"), (300, "KA02MN1003")):
+        conn.execute(
+            "INSERT INTO parking_history (vehicle_number, slot_number, booking_time,"
+            " exit_time, status) VALUES (?,?,?,?,?)",
+            (plate, 1, _utc(start), _utc(start + timedelta(minutes=minutes)), "Completed"),
+        )
+    conn.commit()
+
+    payload = analytics.build_analytics(conn, lot_config.read_lot(conn), days=7)
+    buckets = {b["label"]: b["count"] for b in payload["dwell"]["buckets"]}
+    assert buckets["<30m"] == 1
+    assert buckets["1–2h"] == 1
+    assert buckets["4h+"] == 1
+    assert payload["dwell"]["samples"] == 3
+    assert payload["dwell"]["median_minutes"] == 75
+    assert payload["turnover"]["per_bay_24h"] >= 0
+
+
+def test_analytics_has_no_revenue_fields(client):
+    payload = client.get("/api/analytics").get_json()
+    text = repr(payload).lower()
+    assert "revenue" not in text
+    assert "price" not in text
+    assert payload["timezone"] == "Asia/Kolkata"
+
+
+# --------------------------------------------------------------------------- #
+# prediction: cancelled stays are not demand, hours are local
+# --------------------------------------------------------------------------- #
+
+def test_prediction_ignores_cancelled_bookings(appmod, conn):
+    import lot_config
+    from ml_model import parking_prediction
+
+    base = datetime(2026, 12, 18, 0, 0, tzinfo=IST)
+    for hour in (8, 9, 10, 17, 18, 19):
+        conn.execute(
+            "INSERT INTO parking_history (vehicle_number, slot_number, booking_time,"
+            " exit_time, status) VALUES (?,?,?,?,?)",
+            ("KA02MN1234", 1, _utc(base + timedelta(hours=hour)),
+             _utc(base + timedelta(hours=hour, minutes=30)), "Completed"),
+        )
+    for hour in (2, 3, 4, 5, 6, 7):
+        conn.execute(
+            "INSERT INTO parking_history (vehicle_number, slot_number, booking_time,"
+            " exit_time, status) VALUES (?,?,?,?,?)",
+            ("KA02MN9999", 2, _utc(base + timedelta(hours=hour)),
+             _utc(base + timedelta(hours=hour, minutes=30)), "Cancelled"),
+        )
+    conn.commit()
+
+    lot = lot_config.read_lot(conn)
+    result = parking_prediction.predict_parking_demand(
+        db_path=appmod.DATABASE,
+        timezone_name=lot["timezone"],
+        capacity=lot["total_slots"],
+    )
+
+    assert isinstance(result, dict), result
+    assert result["sample_size"] == 6           # cancelled rows excluded
+    assert result["capacity"] == lot["total_slots"]
+    busy = sum(result["hourly_predictions"][h] for h in (8, 9, 10, 17, 18, 19)) / 6
+    quiet = sum(result["hourly_predictions"][h] for h in (2, 3, 4, 5, 6, 7)) / 6
+    assert busy > quiet
+    assert 0 <= result["peak_hour"] <= 23
+
+
+def test_prediction_admits_when_data_is_thin(appmod):
+    from ml_model import parking_prediction
+
+    result = parking_prediction.predict_parking_demand(db_path=appmod.DATABASE)
+    assert isinstance(result, str)
+    assert "not enough" in result.lower()
+
+
+def test_prediction_endpoint_shape(client):
+    body = client.get("/api/prediction").get_json()
+    assert "available" in body or "unavailable" in body or "message" in body
+
+
+# --------------------------------------------------------------------------- #
+# pilot hardening
+# --------------------------------------------------------------------------- #
+
+def test_healthz_reports_database_and_lot(client):
+    body = client.get("/healthz").get_json()
+    assert body["status"] == "ok"
+    assert body["checks"]["database"] == "ok"
+    assert body["version"] == "2.0.0"
+    assert body["lot"]["total_slots"] == 12
+
+
+def test_content_length_cap_is_16mb(appmod):
+    assert appmod.app.config["MAX_CONTENT_LENGTH"] == 16 * 1024 * 1024
+
+
+def test_unknown_route_returns_json_404(client):
+    response = client.get("/api/nope")
+    assert response.status_code == 404
+    assert response.get_json()["message"]

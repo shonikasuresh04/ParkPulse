@@ -1,0 +1,5 @@
+# Development + test dependencies.
+#   pip install -r requirements-dev.txt
+-r requirements.txt
+pytest==9.2.0
+onnx==1.24.0   # only used to synthesise fake ONNX models in tests/test_vision.py

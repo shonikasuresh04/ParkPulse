@@ -1,0 +1,333 @@
+"""Gate events, the audit trail, and the live stream broker.
+
+Every camera decision is persisted here — including failures — so OCR accuracy
+is measurable rather than anecdotal. Human corrections land in ``audit_log``
+with actor, reason and before/after snapshots.
+
+Only derived metadata is stored: never the image itself.
+"""
+
+from __future__ import annotations
+
+import json
+import queue
+import sqlite3
+import threading
+
+from timeutil import iso_utc, local_iso, parse_db_utc
+
+DECISIONS = ("Allocated", "Freed", "Failed", "Overridden")
+PHASES = ("entry", "exit")
+MAX_PAGE_SIZE = 100
+DEFAULT_PAGE_SIZE = 25
+
+REVIEW_CONFIDENCE = 0.70  # below this a scan is queued for human triage
+
+
+def ensure_schema(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS scan_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            phase TEXT NOT NULL,
+            gate TEXT NOT NULL DEFAULT 'gate-1',
+            plate_raw TEXT,
+            plate_normalized TEXT,
+            confidence REAL,
+            latency_ms REAL,
+            decision TEXT NOT NULL,
+            reason TEXT,
+            slot_number INTEGER,
+            category TEXT,
+            actor TEXT,
+            override_reason TEXT,
+            meta TEXT
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            actor TEXT,
+            action TEXT NOT NULL,
+            entity TEXT NOT NULL,
+            entity_id TEXT,
+            before_json TEXT,
+            after_json TEXT,
+            reason TEXT,
+            notes TEXT
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_scan_events_created ON scan_events(id DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_scan_events_confidence ON scan_events(confidence)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_scan_events_decision ON scan_events(decision)"
+    )
+    conn.commit()
+
+
+# --- Writes ------------------------------------------------------------
+
+
+def record_scan(
+    conn: sqlite3.Connection,
+    *,
+    phase: str,
+    decision: str,
+    plate_raw: str | None = None,
+    plate_normalized: str | None = None,
+    confidence: float | None = None,
+    latency_ms: float | None = None,
+    reason: str | None = None,
+    slot_number: int | None = None,
+    category: str | None = None,
+    actor: str | None = None,
+    meta: dict | None = None,
+) -> int:
+    cursor = conn.execute(
+        """
+        INSERT INTO scan_events (
+            phase, gate, plate_raw, plate_normalized, confidence, latency_ms,
+            decision, reason, slot_number, category, actor, meta
+        ) VALUES (?, 'gate-1', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            phase,
+            plate_raw,
+            plate_normalized,
+            confidence,
+            latency_ms,
+            decision,
+            reason,
+            slot_number,
+            category,
+            actor,
+            json.dumps(meta, separators=(",", ":")) if meta else None,
+        ),
+    )
+    conn.commit()
+    return int(cursor.lastrowid)
+
+
+def record_audit(
+    conn: sqlite3.Connection,
+    *,
+    actor: str,
+    action: str,
+    entity: str,
+    entity_id,
+    before: dict | None = None,
+    after: dict | None = None,
+    reason: str | None = None,
+    notes: str | None = None,
+) -> int:
+    cursor = conn.execute(
+        """
+        INSERT INTO audit_log (
+            actor, action, entity, entity_id, before_json, after_json, reason, notes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            actor,
+            action,
+            entity,
+            str(entity_id) if entity_id is not None else None,
+            json.dumps(before, separators=(",", ":")) if before is not None else None,
+            json.dumps(after, separators=(",", ":")) if after is not None else None,
+            reason,
+            notes,
+        ),
+    )
+    conn.commit()
+    return int(cursor.lastrowid)
+
+
+# --- Reads -------------------------------------------------------------
+
+
+def serialize_event(row: sqlite3.Row) -> dict:
+    """One wire shape for both the REST list and the SSE stream."""
+    meta = None
+    if row["meta"]:
+        try:
+            meta = json.loads(row["meta"])
+        except (TypeError, ValueError):
+            meta = None
+
+    return {
+        "id": row["id"],
+        "created_at": iso_utc(row["created_at"]),
+        "created_at_local": local_iso(row["created_at"]),
+        "phase": row["phase"],
+        "gate": row["gate"],
+        "plate_raw": row["plate_raw"],
+        "plate_normalized": row["plate_normalized"],
+        "confidence": row["confidence"],
+        "latency_ms": row["latency_ms"],
+        "decision": row["decision"],
+        "reason": row["reason"],
+        "slot_number": row["slot_number"],
+        "category": row["category"],
+        "actor": row["actor"],
+        "override_reason": row["override_reason"],
+        "needs_review": needs_review(row),
+        "meta": meta,
+    }
+
+
+def needs_review(row: sqlite3.Row) -> bool:
+    """A scan an attendant should look at: low confidence or a hard failure."""
+    confidence = row["confidence"]
+    if confidence is not None and confidence < REVIEW_CONFIDENCE:
+        return True
+    return row["decision"] == "Failed"
+
+
+def query_events(
+    conn: sqlite3.Connection,
+    *,
+    limit: int = DEFAULT_PAGE_SIZE,
+    before: int | None = None,
+    decision: str | None = None,
+    phase: str | None = None,
+    min_confidence: float | None = None,
+    max_confidence: float | None = None,
+    plate: str | None = None,
+    review_only: bool = False,
+) -> dict:
+    """Cursor-paginated, newest first. Cursors are event ids, not offsets."""
+    size = max(1, min(int(limit or DEFAULT_PAGE_SIZE), MAX_PAGE_SIZE))
+
+    where: list[str] = []
+    params: list = []
+
+    if before is not None:
+        where.append("id < ?")
+        params.append(int(before))
+    if decision:
+        where.append("decision = ?")
+        params.append(decision)
+    if phase:
+        where.append("phase = ?")
+        params.append(phase)
+    if min_confidence is not None:
+        where.append("COALESCE(confidence, 0) >= ?")
+        params.append(float(min_confidence))
+    if max_confidence is not None:
+        where.append("COALESCE(confidence, 0) <= ?")
+        params.append(float(max_confidence))
+    if plate:
+        where.append("UPPER(COALESCE(plate_normalized, plate_raw, '')) LIKE ?")
+        params.append(f"%{plate.strip().upper()}%")
+    if review_only:
+        where.append(
+            "(decision = 'Failed' OR (confidence IS NOT NULL AND confidence < ?))"
+        )
+        params.append(REVIEW_CONFIDENCE)
+
+    clause = f"WHERE {' AND '.join(where)}" if where else ""
+    rows = conn.execute(
+        f"SELECT * FROM scan_events {clause} ORDER BY id DESC LIMIT ?",
+        (*params, size + 1),
+    ).fetchall()
+
+    has_more = len(rows) > size
+    page = rows[:size]
+
+    return {
+        "events": [serialize_event(row) for row in page],
+        "next_cursor": page[-1]["id"] if page and has_more else None,
+        "has_more": has_more,
+        "page_size": size,
+        "review_confidence": REVIEW_CONFIDENCE,
+    }
+
+
+def event_by_id(conn: sqlite3.Connection, event_id: int) -> sqlite3.Row | None:
+    return conn.execute("SELECT * FROM scan_events WHERE id = ?", (event_id,)).fetchone()
+
+
+def recent_audit(conn: sqlite3.Connection, limit: int = 20) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (int(limit),)
+    ).fetchall()
+
+    out = []
+    for row in rows:
+        out.append(
+            {
+                "id": row["id"],
+                "created_at": iso_utc(row["created_at"]),
+                "created_at_local": local_iso(row["created_at"]),
+                "actor": row["actor"],
+                "action": row["action"],
+                "entity": row["entity"],
+                "entity_id": row["entity_id"],
+                "reason": row["reason"],
+                "notes": row["notes"],
+                "before": _safe_json(row["before_json"]),
+                "after": _safe_json(row["after_json"]),
+            }
+        )
+    return out
+
+
+def _safe_json(raw):
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+# --- Live broker (SSE fan-out) -----------------------------------------
+
+
+class Broker:
+    """In-process fan-out for gate events.
+
+    Deliberately simple: one process, one lock, bounded queues. A publisher
+    never blocks on a slow subscriber — it drops the payload for that subscriber
+    and the client's next poll/reconnect reconciles.
+    """
+
+    def __init__(self, max_queue: int = 64):
+        self._subscribers: set[queue.Queue] = set()
+        self._lock = threading.Lock()
+        self._max_queue = max_queue
+
+    def subscribe(self) -> queue.Queue:
+        inbox: queue.Queue = queue.Queue(maxsize=self._max_queue)
+        with self._lock:
+            self._subscribers.add(inbox)
+        return inbox
+
+    def unsubscribe(self, inbox: queue.Queue) -> None:
+        with self._lock:
+            self._subscribers.discard(inbox)
+
+    def publish(self, payload: dict) -> None:
+        with self._lock:
+            targets = list(self._subscribers)
+        for inbox in targets:
+            try:
+                inbox.put_nowait(payload)
+            except queue.Full:
+                continue
+
+    @property
+    def subscriber_count(self) -> int:
+        with self._lock:
+            return len(self._subscribers)
+
+
+BROKER = Broker()
