@@ -131,7 +131,7 @@ export function createEventFeed(options = {}) {
     on: {
       click: () => {
         flushBuffer();
-        list.scrollTop = 0;
+        stage.scrollTop = 0;
       },
     },
   });
@@ -172,12 +172,21 @@ export function createEventFeed(options = {}) {
   }
 
   function atTop() {
-    return list.scrollTop <= 4;
+    // `.event-feed__stage` is the scroll container (overflow-y: auto in
+    // console.css); the <ol> inside it never scrolls. Reading the list's
+    // scrollTop made this guard permanently true, so buffering never engaged.
+    return stage.scrollTop <= 8;
   }
 
   function insert(event) {
     const row = eventRow(event, { onOverride, onSelect });
+    const pinned = stage.scrollTop;
     list.prepend(row);
+
+    // Belt and braces: if a row is ever inserted above a scrolled viewport,
+    // restore the offset so the operator's row stays put.
+    if (pinned > 0) stage.scrollTop = pinned + row.offsetHeight;
+
     rendered += 1;
 
     while (list.children.length > limit) {

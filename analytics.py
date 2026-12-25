@@ -62,15 +62,21 @@ def collect_sessions(conn: sqlite3.Connection, days: int = 7) -> list[dict]:
         end = parse_db_utc(row["exit_time"])
         if not start:
             continue
+        status = (row["status"] or "").strip()
+        cancelled = status.lower() == "cancelled"
         sessions.append(
             {
                 "vehicle": row["vehicle_number"],
                 "slot": row["slot_number"],
                 "start": start,
+                # A cancelled stay never occupied a bay, so it has no duration.
+                # `end` is recorded for the ledger's sake; it is excluded from
+                # every occupancy calculation below.
                 "end": end or now,
-                "status": (row["status"] or "").strip(),
+                "status": status,
                 "vehicle_type": row["vehicle_type"],
                 "active": False,
+                "cancelled": cancelled,
             }
         )
 
@@ -95,6 +101,7 @@ def collect_sessions(conn: sqlite3.Connection, days: int = 7) -> list[dict]:
                 "status": "Active",
                 "vehicle_type": row["vehicle_type"],
                 "active": True,
+                "cancelled": False,
             }
         )
 
@@ -129,6 +136,12 @@ def build_analytics(conn: sqlite3.Connection, lot: dict, days: int = 7) -> dict:
         occupied_minutes = 0.0
 
         for session in sessions:
+            # Cancelled stays are not occupancy: they contribute zero bay
+            # minutes, zero entries and zero exits. They surface only in the
+            # cancellation count.
+            if session.get("cancelled"):
+                continue
+
             # Count arrivals/departures on the half-open interval first: a stay
             # that ends exactly on the hour still ends *in* that hour, even
             # though it occupies zero minutes of it.

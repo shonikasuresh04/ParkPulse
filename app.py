@@ -92,6 +92,12 @@ RETENTION_DAYS = int(os.environ.get("PARKPULSE_RETENTION_DAYS", "30"))
 def get_db_connection():
     conn = sqlite3.connect(DATABASE, timeout=10)
     conn.row_factory = sqlite3.Row
+    # WAL keeps readers (analytics, SSE-driven polling) off the writer's back,
+    # and the busy timeout lets a gate write wait out a maintenance VACUUM
+    # instead of failing with "database is locked".
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 10000")
+    conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
@@ -2114,4 +2120,9 @@ create_tables()
 
 
 if __name__ == "__main__":
-    app.run(debug=True, threaded=True)
+    # Never expose the Werkzeug debugger by accident: opt in explicitly.
+    is_debug = os.environ.get("FLASK_DEBUG", "0") == "1"
+    # Bind all interfaces by default so the sandbox preview proxy can reach it.
+    host = os.environ.get("PARKPULSE_HOST", "0.0.0.0")
+    port = int(os.environ.get("PARKPULSE_PORT", os.environ.get("PORT", "5000")))
+    app.run(host=host, port=port, debug=is_debug, threaded=True)
