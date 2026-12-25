@@ -62,6 +62,12 @@ def create_tables():
         ON reservations(reservation_date, slot_number, entry_time, exit_time)
     ''')
 
+    # Camera scan: remember the vehicle category (SUV/sedan/hatchback).
+    for table in ("bookings", "parking_history"):
+        columns = [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
+        if "vehicle_type" not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN vehicle_type TEXT")
+
     conn.commit()
     conn.close()
 
@@ -646,6 +652,198 @@ def get_prediction():
         'quietest_hour': prediction['quietest_hour'],
         'quietest_hour_formatted': prediction['quietest_hour_formatted'],
         'recommendation': prediction['recommendation']
+    })
+
+
+# CAMERA SCAN (AI VISION)
+
+def _decode_image(payload):
+    import base64 as _base64
+
+    import cv2
+    import numpy as np
+
+    raw = payload.get("image") or ""
+    if "," in raw:
+        raw = raw.split(",", 1)[1]
+    try:
+        buf = np.frombuffer(_base64.b64decode(raw), dtype=np.uint8)
+    except Exception:
+        return None
+    if buf.size == 0:
+        return None
+    return cv2.imdecode(buf, cv2.IMREAD_COLOR)
+
+
+@app.route("/api/scan", methods=["POST"])
+def scan_vehicle():
+    """Read a camera photo: plate + category, then allocate or free a slot."""
+    data = request.get_json(silent=True) or {}
+    phase = data.get("phase", "entry")
+    if phase not in ("entry", "exit"):
+        return jsonify({"message": "phase must be 'entry' or 'exit'."}), 400
+
+    img = _decode_image(data)
+    if img is None:
+        return jsonify({"message": "Could not read the attached photo."}), 400
+
+    try:
+        from ml_model.vision.config import VisionError
+        from ml_model.vision.pipeline import process_frame
+    except ImportError as exc:
+        return jsonify({
+            "message": (
+                "Vision dependencies are not installed. "
+                "Run: pip install -r requirements.txt"
+            ),
+            "detail": str(exc),
+        }), 503
+
+    try:
+        result = process_frame(img)
+    except VisionError as exc:
+        return jsonify({"message": str(exc)}), 503
+    except Exception:
+        app.logger.exception("Camera scan failed")
+        return jsonify({"message": "Scan failed. Please try again."}), 500
+
+    if not result["vehicles"]:
+        return jsonify({
+            "message": (
+                "No vehicle detected. Move closer to the camera "
+                "or improve the lighting."
+            )
+        }), 422
+
+    vehicle = result["vehicles"][0]
+    category = vehicle["category"]
+    plate_info = vehicle["plate"] or {}
+    plate_text = plate_info.get("text", "")
+
+    if phase == "entry":
+        if not plate_text:
+            return jsonify({
+                "message": (
+                    "Vehicle seen, but the number plate could not be read. "
+                    "Retake the photo."
+                ),
+                "category": category,
+                "dims": vehicle["dims"],
+            }), 422
+
+        conn = get_db_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+
+            existing = conn.execute(
+                "SELECT id FROM bookings WHERE vehicle_number = ?",
+                (plate_text,)
+            ).fetchone()
+            if existing:
+                conn.rollback()
+                return jsonify({
+                    "message": f"{plate_text} already has an active booking."
+                }), 400
+
+            today = date.today().isoformat()
+            now = datetime.now().strftime("%H:%M")
+            active = conn.execute('''
+                SELECT DISTINCT slot_number
+                FROM reservations
+                WHERE reservation_date = ?
+                  AND status = 'Confirmed'
+                  AND entry_time <= ?
+                  AND exit_time > ?
+            ''', (today, now, now)).fetchall()
+
+            occupied = {row["slot_number"] for row in active}
+            occupied |= {
+                row["slot_number"]
+                for row in conn.execute("SELECT slot_number FROM bookings")
+            }
+
+            from ml_model.slot_allocation import allocate
+
+            slot = allocate(category, occupied)
+            if slot is None:
+                conn.rollback()
+                return jsonify({
+                    "message": f"No slot fits a {category} right now."
+                }), 400
+
+            conn.execute(
+                "INSERT INTO bookings (vehicle_number, slot_number, vehicle_type) "
+                "VALUES (?, ?, ?)",
+                (plate_text, slot, category)
+            )
+            conn.commit()
+
+        except sqlite3.Error:
+            conn.rollback()
+            app.logger.exception("Scan booking failed")
+            return jsonify({"message": "Could not complete the booking."}), 500
+        finally:
+            conn.close()
+
+        return jsonify({
+            "message": f"{plate_text} ({category}) allocated to slot {slot}.",
+            "phase": "entry",
+            "plate": plate_text,
+            "category": category,
+            "slot": slot,
+            "dims": vehicle["dims"],
+            "plate_confidence": plate_info.get("confidence"),
+            "timing_ms": result["timing_ms"],
+        })
+
+    # ---- exit ----
+    if not plate_text:
+        return jsonify({
+            "message": "The number plate could not be read. Retake the photo."
+        }), 422
+
+    conn = get_db_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        booking = conn.execute(
+            "SELECT * FROM bookings WHERE vehicle_number = ?",
+            (plate_text,)
+        ).fetchone()
+        if booking is None:
+            conn.rollback()
+            return jsonify({
+                "message": f"No active booking found for {plate_text}."
+            }), 404
+
+        conn.execute('''
+            INSERT INTO parking_history
+            (vehicle_number, slot_number, booking_time, status, vehicle_type)
+            VALUES (?, ?, ?, 'Completed', ?)
+        ''', (
+            booking["vehicle_number"],
+            booking["slot_number"],
+            booking["booking_time"],
+            booking["vehicle_type"] or category,
+        ))
+        conn.execute("DELETE FROM bookings WHERE id = ?", (booking["id"],))
+        conn.commit()
+        slot = booking["slot_number"]
+
+    except sqlite3.Error:
+        conn.rollback()
+        app.logger.exception("Scan exit failed")
+        return jsonify({"message": "Could not complete parking out."}), 500
+    finally:
+        conn.close()
+
+    return jsonify({
+        "message": f"{plate_text} parked out. Slot {slot} is free.",
+        "phase": "exit",
+        "plate": plate_text,
+        "category": category,
+        "slot": slot,
+        "timing_ms": result["timing_ms"],
     })
 
 

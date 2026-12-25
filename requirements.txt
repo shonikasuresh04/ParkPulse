@@ -4,3 +4,5 @@ pandas
 scikit-learn
 matplotlib
 gunicorn
+onnxruntime
+opencv-python-headless

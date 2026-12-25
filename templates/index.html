@@ -272,6 +272,45 @@
                     Use time-based reservations above to select a specific date and duration.
                 </div>
 
+                <div class="divider"></div>
+
+                <!-- CAMERA SCAN -->
+                <div class="panel-heading">
+                    <div>
+                        <p class="eyebrow">AI CAMERA GATE</p>
+                        <h3>Camera Scan (Entry / Exit)</h3>
+                    </div>
+                </div>
+
+                <label for="scanPhase">Gate action</label>
+                <select id="scanPhase">
+                    <option value="entry">Entry — allocate slot</option>
+                    <option value="exit">Exit — free slot</option>
+                </select>
+
+                <label for="scanPhoto">Camera photo</label>
+                <input
+                    type="file"
+                    id="scanPhoto"
+                    accept="image/*"
+                    capture="environment"
+                >
+
+                <button
+                    type="button"
+                    class="primary-button"
+                    id="scanButton"
+                >
+                    <span>📷</span> Scan Vehicle
+                </button>
+
+                <div
+                    id="scanResult"
+                    class="message"
+                    role="status"
+                    aria-live="polite"
+                ></div>
+
             </section>
 
             <!-- RIGHT COLUMN -->
